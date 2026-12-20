@@ -1,4 +1,4 @@
-import { Check, Copy, X } from 'lucide-react';
+import { Check, Copy, Trash2, X } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 import { SCHEMA_LIMITS } from '../lib/constants';
 import type { UserProfile } from '../types/hearth';
@@ -7,11 +7,12 @@ import { Avatar } from './Avatar';
 interface EditProfileModalProps {
   profile: UserProfile;
   onClose: () => void;
-  onSaveName: (name: string) => Promise<void>;
+  onSaveProfile: (updates: { displayName: string; photoURL: string }) => Promise<void>;
 }
 
-export function EditProfileModal({ profile, onClose, onSaveName }: EditProfileModalProps) {
+export function EditProfileModal({ profile, onClose, onSaveProfile }: EditProfileModalProps) {
   const [name, setName] = useState(profile.displayName);
+  const [photoURL, setPhotoURL] = useState(profile.photoURL || '');
   const [saving, setSaving] = useState(false);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -35,10 +36,10 @@ export function EditProfileModal({ profile, onClose, onSaveName }: EditProfileMo
     setError(null);
     setSaving(true);
     try {
-      await onSaveName(name.trim());
+      await onSaveProfile({ displayName: name.trim(), photoURL: photoURL.trim() });
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not save display name.');
+      setError(err instanceof Error ? err.message : 'Could not save profile.');
     } finally {
       setSaving(false);
     }
@@ -70,7 +71,7 @@ export function EditProfileModal({ profile, onClose, onSaveName }: EditProfileMo
         </div>
 
         <div className="mt-5 flex items-center gap-3">
-          <Avatar name={name || profile.displayName} photoURL={profile.photoURL} size="lg" />
+          <Avatar name={name || profile.displayName} photoURL={photoURL.trim()} size="lg" />
           <div className="min-w-0">
             <div className="truncate text-sm font-medium text-[#EAE6E1]">
               {name || profile.displayName}
@@ -104,6 +105,36 @@ export function EditProfileModal({ profile, onClose, onSaveName }: EditProfileMo
               onChange={(e) => setName(e.target.value)}
               className="mt-1.5 h-10 w-full rounded-lg border border-[rgba(255,248,240,0.1)] bg-[#161514] px-3 text-sm text-[#EAE6E1] outline-none transition-colors focus:border-[#7B8FA1]"
             />
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="photo-url-input" className="block text-xs font-medium text-[#9E9890]">
+                Avatar image URL <span className="text-[#76716A]">(optional)</span>
+              </label>
+              {photoURL.trim() && (
+                <button
+                  type="button"
+                  onClick={() => setPhotoURL('')}
+                  className="inline-flex items-center gap-1 text-[11px] text-[#9E9890] transition-colors hover:text-[#EAE6E1]"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  <span>Use initials</span>
+                </button>
+              )}
+            </div>
+            <input
+              id="photo-url-input"
+              type="url"
+              placeholder="Leave blank to show your initials"
+              maxLength={SCHEMA_LIMITS.PHOTO_URL_MAX}
+              value={photoURL}
+              onChange={(e) => setPhotoURL(e.target.value)}
+              className="mt-1.5 h-10 w-full rounded-lg border border-[rgba(255,248,240,0.1)] bg-[#161514] px-3 text-sm text-[#EAE6E1] placeholder:text-[#76716A] outline-none transition-colors focus:border-[#7B8FA1]"
+            />
+            <p className="mt-1 text-[11px] text-[#76716A]">
+              Paste any direct image link (https://…), or leave empty for your letter avatar.
+            </p>
           </div>
 
           {error && (

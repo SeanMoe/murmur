@@ -1,5 +1,6 @@
 import { Mic, RotateCcw, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { getNativePttStatus, isTauriDesktop, setNativePttBinding } from '../lib/tauri';
 import {
   buildPttBinding,
   DEFAULT_VOICE_SETTINGS,
@@ -33,10 +34,14 @@ export function VoiceSettingsModal({
   const [testingMic, setTestingMic] = useState(false);
   const [testLevel, setTestLevel] = useState(0);
   const [deviceError, setDeviceError] = useState<string | null>(null);
+  const [nativePttError, setNativePttError] = useState<string | null>(null);
 
+  const isDesktop = isTauriDesktop();
   const testCleanupRef = useRef<(() => void) | null>(null);
   const captureBtnRef = useRef<HTMLButtonElement | null>(null);
   const heldModifierCodeRef = useRef<string | null>(null);
+  const latestPttKeyRef = useRef(settings.pttKey);
+  latestPttKeyRef.current = settings.pttKey;
 
   const supportsOutputSelect =
     typeof HTMLMediaElement !== 'undefined' &&
@@ -57,10 +62,26 @@ export function VoiceSettingsModal({
   useEffect(() => {
     void loadDevices();
     navigator.mediaDevices?.addEventListener?.('devicechange', loadDevices);
+    if (isDesktop) {
+      void getNativePttStatus().then((status) => {
+        if (status?.listenerError) {
+          setNativePttError(status.listenerError);
+        }
+      });
+    }
     return () => {
       navigator.mediaDevices?.removeEventListener?.('devicechange', loadDevices);
     };
-  }, []);
+  }, [isDesktop]);
+
+  // Pause global PTT while recording a new binding so pressing the old binding does not hot-mic
+  useEffect(() => {
+    if (!isDesktop || !isInVoice || settings.inputMode !== 'ptt' || !capturingKey) return;
+    void setNativePttBinding('');
+    return () => {
+      void setNativePttBinding(latestPttKeyRef.current);
+    };
+  }, [isDesktop, isInVoice, settings.inputMode, capturingKey]);
 
   // Capture push-to-talk key, combo, standalone modifier, or mouse button
   useEffect(() => {
@@ -242,7 +263,9 @@ export function VoiceSettingsModal({
               Voice settings
             </h2>
             <p className="mt-0.5 text-xs text-[#9E9890]">
-              Saved in this browser. Changes apply right away while you are in voice.
+              {isDesktop
+                ? 'Saved locally on this device. Changes apply right away while you are in voice.'
+                : 'Saved in this browser. Changes apply right away while you are in voice.'}
             </p>
           </div>
           <button
@@ -467,9 +490,16 @@ export function VoiceSettingsModal({
                   </button>
                 </div>
                 <p className="text-[11px] leading-relaxed text-[#76716A]">
-                  Web browsers only send key and mouse events while this tab is focused. Use Voice
-                  activity mode when playing games or switching windows.
+                  {isDesktop
+                    ? 'Global push-to-talk is active even when Murmur is unfocused or minimized.'
+                    : 'Web browsers only send key and mouse events while this tab is focused. Use Voice activity mode when playing games or switching windows.'}
                 </p>
+                {nativePttError && (
+                  <p className="text-[11px] leading-relaxed text-[#C96D61]" role="alert">
+                    Global input listener could not start ({nativePttError}). Check OS Input
+                    Monitoring permissions.
+                  </p>
+                )}
 
                 <div>
                   <div className="flex items-center justify-between text-xs">

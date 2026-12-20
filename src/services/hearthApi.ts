@@ -44,7 +44,8 @@ export async function ensureUserProfile(user: {
     const safeName = (user.displayName || user.email?.split('@')[0] || 'Friend')
       .trim()
       .slice(0, SCHEMA_LIMITS.DISPLAY_NAME_MAX);
-    const safePhoto = (user.photoURL || '').slice(0, SCHEMA_LIMITS.PHOTO_URL_MAX);
+    // Default to empty so avatars fall back to initials instead of locking to a Google photo.
+    const safePhoto = '';
     const safeEmail = (user.email || '').slice(0, SCHEMA_LIMITS.EMAIL_MAX);
 
     let chosenCode = generateFriendCode(safeName);
@@ -86,6 +87,46 @@ export async function ensureUserProfile(user: {
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, profilePath);
+  }
+}
+
+export function normalizePhotoUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  if (trimmed.length > SCHEMA_LIMITS.PHOTO_URL_MAX) {
+    throw new Error(`Image URL must be ${SCHEMA_LIMITS.PHOTO_URL_MAX} characters or fewer.`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('Enter a valid http:// or https:// image URL, or leave it blank for initials.');
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('Image URL must start with https:// or http://.');
+  }
+  return trimmed;
+}
+
+export async function updateUserProfile(
+  uid: string,
+  updates: { displayName: string; photoURL: string },
+): Promise<{ displayName: string; photoURL: string }> {
+  const safeName = updates.displayName.trim().slice(0, SCHEMA_LIMITS.DISPLAY_NAME_MAX);
+  if (safeName.length < SCHEMA_LIMITS.DISPLAY_NAME_MIN) {
+    throw new Error('Display name cannot be empty.');
+  }
+  const safePhoto = normalizePhotoUrl(updates.photoURL);
+  const path = `profiles/${uid}`;
+  try {
+    await updateDoc(doc(db, 'profiles', uid), {
+      displayName: safeName,
+      photoURL: safePhoto,
+      updatedAt: serverTimestamp(),
+    });
+    return { displayName: safeName, photoURL: safePhoto };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 

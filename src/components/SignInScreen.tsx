@@ -1,10 +1,35 @@
-import { Volume2 } from 'lucide-react';
+import { ArrowRight, KeyRound, Mail, Volume2 } from 'lucide-react';
+import { useState, type FormEvent } from 'react';
 import { useAuth } from '../hooks/useAuth';
+import { isTauriDesktop } from '../lib/tauri';
 
 const BACKDROP_URL = '/src/assets/images/signin_ambient_backdrop_1797795196083.jpg';
 
 export function SignInScreen() {
-  const { signInWithGoogle, signingIn, authError } = useAuth();
+  const {
+    signInWithGoogle,
+    sendEmailSignInLink,
+    completeEmailSignInLink,
+    resetEmailSignIn,
+    emailLinkSentTo,
+    pendingBrowserLink,
+    signingIn,
+    authError,
+  } = useAuth();
+
+  const [email, setEmail] = useState(emailLinkSentTo || '');
+  const [pastedLink, setPastedLink] = useState('');
+  const isDesktop = isTauriDesktop();
+
+  const handleSendLink = async (e: FormEvent) => {
+    e.preventDefault();
+    await sendEmailSignInLink(email);
+  };
+
+  const handleVerifyLink = async (e: FormEvent) => {
+    e.preventDefault();
+    await completeEmailSignInLink(pendingBrowserLink || pastedLink, email || emailLinkSentTo || '');
+  };
 
   return (
     <div className="relative flex min-h-screen w-full overflow-hidden bg-[#161514] text-[#EAE6E1]">
@@ -25,7 +50,7 @@ export function SignInScreen() {
           </span>
         </header>
 
-        <main className="my-auto max-w-xl py-12">
+        <main className="my-auto max-w-xl py-10">
           <h1 className="font-display text-4xl font-semibold leading-[1.12] tracking-tight text-[#EAE6E1] [text-wrap:balance] sm:text-5xl">
             Simple group chats with a voice room always open.
           </h1>
@@ -34,16 +59,148 @@ export function SignInScreen() {
             straight into each chat—no servers and far fewer notifications.
           </p>
 
-          <div className="mt-9 flex flex-col items-start gap-4 sm:flex-row sm:items-center">
+          <div className="mt-8 max-w-sm space-y-4">
+            {pendingBrowserLink ? (
+              <form
+                onSubmit={(e) => void handleVerifyLink(e)}
+                className="space-y-3 rounded-xl border border-[rgba(255,248,240,0.1)] bg-[#1E1C1A]/90 p-4 backdrop-blur-sm"
+              >
+                <div className="text-xs font-medium text-[#EAE6E1]">
+                  Confirm your email to finish signing in
+                </div>
+                <input
+                  type="email"
+                  required
+                  autoFocus
+                  placeholder="you@example.com"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  className="h-10 w-full rounded-lg border border-[rgba(255,248,240,0.12)] bg-[#161514] px-3 text-sm text-[#EAE6E1] placeholder:text-[#76716A] outline-none transition-colors focus:border-[#7B8FA1]"
+                />
+                <div className="flex items-center gap-2">
+                  <button
+                    type="submit"
+                    disabled={signingIn || !email.trim()}
+                    className="inline-flex h-10 flex-1 items-center justify-center gap-2 rounded-lg bg-[#EAE6E1] px-4 text-sm font-semibold text-[#161514] transition-colors hover:bg-white disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    <KeyRound className="h-4 w-4" />
+                    <span>{signingIn ? 'Verifying…' : 'Complete sign-in'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={resetEmailSignIn}
+                    className="h-10 rounded-lg px-3 text-xs font-medium text-[#9E9890] transition-colors hover:bg-[#262422] hover:text-[#EAE6E1]"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            ) : emailLinkSentTo ? (
+              <form
+                onSubmit={(e) => void handleVerifyLink(e)}
+                className="space-y-3 rounded-xl border border-[rgba(255,248,240,0.1)] bg-[#1E1C1A]/90 p-4 backdrop-blur-sm"
+              >
+                <div className="flex items-start gap-2.5">
+                  <Mail className="mt-0.5 h-4 w-4 shrink-0 text-[#6E9E87]" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-[#EAE6E1]">
+                      Sign-in link sent to{' '}
+                      <span className="font-mono text-[#6E9E87]">{emailLinkSentTo}</span>
+                    </div>
+                    <p className="mt-1 text-[11px] leading-relaxed text-[#9E9890]">
+                      {isDesktop
+                        ? 'Open the email, right-click the sign-in link → Copy link address, and paste it below to authenticate without a password.'
+                        : 'Click the link in your email, or copy and paste the link URL below to finish signing in.'}
+                    </p>
+                  </div>
+                </div>
+
+                <input
+                  type="url"
+                  required
+                  autoFocus
+                  placeholder="Paste sign-in link from your email…"
+                  value={pastedLink}
+                  onChange={(e) => setPastedLink(e.target.value)}
+                  className="h-10 w-full rounded-lg border border-[rgba(255,248,240,0.12)] bg-[#161514] px-3 font-mono text-xs text-[#EAE6E1] placeholder:font-sans placeholder:text-[#76716A] outline-none transition-colors focus:border-[#7B8FA1]"
+                />
+
+                <button
+                  type="submit"
+                  disabled={signingIn || !pastedLink.trim()}
+                  className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-[#EAE6E1] px-4 text-sm font-semibold text-[#161514] transition-colors hover:bg-white disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  <KeyRound className="h-4 w-4" />
+                  <span>{signingIn ? 'Verifying…' : 'Verify & sign in'}</span>
+                </button>
+
+                <div className="flex items-center justify-between pt-0.5 text-[11px] text-[#9E9890]">
+                  <button
+                    type="button"
+                    disabled={signingIn}
+                    onClick={() => void sendEmailSignInLink(emailLinkSentTo)}
+                    className="transition-colors hover:text-[#EAE6E1] disabled:opacity-50"
+                  >
+                    Resend link
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPastedLink('');
+                      resetEmailSignIn();
+                    }}
+                    className="transition-colors hover:text-[#EAE6E1]"
+                  >
+                    Use a different email
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <form onSubmit={(e) => void handleSendLink(e)} className="space-y-2.5">
+                <label htmlFor="signin-email" className="block text-xs font-medium text-[#9E9890]">
+                  Passwordless email sign-in
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    id="signin-email"
+                    type="email"
+                    required
+                    autoComplete="email"
+                    placeholder="you@example.com"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    className="h-11 min-w-0 flex-1 rounded-lg border border-[rgba(255,248,240,0.12)] bg-[#1E1C1A]/90 px-3.5 text-sm text-[#EAE6E1] placeholder:text-[#76716A] outline-none transition-colors focus:border-[#7B8FA1]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={signingIn || !email.trim()}
+                    className="inline-flex h-11 shrink-0 items-center justify-center gap-2 rounded-lg bg-[#EAE6E1] px-4 text-sm font-semibold text-[#161514] transition-colors hover:bg-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7B8FA1] disabled:cursor-not-allowed disabled:opacity-60 whitespace-nowrap"
+                  >
+                    <span>{signingIn ? 'Sending…' : 'Send link'}</span>
+                    <ArrowRight className="h-4 w-4" />
+                  </button>
+                </div>
+                <p className="text-[11px] text-[#76716A]">
+                  No passwords—we email a one-time sign-in link whenever you authenticate.
+                </p>
+              </form>
+            )}
+
+            <div className="flex items-center gap-3">
+              <div className="h-px flex-1 bg-[rgba(255,248,240,0.08)]" />
+              <span className="text-[11px] uppercase tracking-wider text-[#76716A]">or</span>
+              <div className="h-px flex-1 bg-[rgba(255,248,240,0.08)]" />
+            </div>
+
             <button
               type="button"
               onClick={() => void signInWithGoogle()}
               disabled={signingIn}
-              className="inline-flex h-11 items-center justify-center gap-3 rounded-lg bg-[#EAE6E1] px-6 text-sm font-semibold text-[#161514] transition-colors hover:bg-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7B8FA1] disabled:cursor-not-allowed disabled:opacity-60 whitespace-nowrap shrink-0"
+              className="inline-flex h-10 w-full items-center justify-center gap-2.5 rounded-lg border border-[rgba(255,248,240,0.12)] bg-[#1E1C1A]/80 px-5 text-sm font-medium text-[#EAE6E1] transition-colors hover:border-[rgba(255,248,240,0.22)] hover:bg-[#262422] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7B8FA1] disabled:cursor-not-allowed disabled:opacity-60 whitespace-nowrap"
             >
               <svg className="h-4 w-4" viewBox="0 0 24 24" aria-hidden="true">
                 <path
-                  fill="#161514"
+                  fill="#EAE6E1"
                   d="M21.35 11.1H12v2.9h5.35c-.23 1.5-1.75 4.4-5.35 4.4-3.22 0-5.85-2.66-5.85-5.94S8.78 6.52 12 6.52c1.83 0 3.06.78 3.76 1.45l2.56-2.46C16.68 3.98 14.55 3 12 3 7.03 3 3 7.03 3 12s4.03 9 9 9c5.19 0 8.63-3.65 8.63-8.79 0-.59-.06-1.04-.14-1.49z"
                 />
               </svg>
@@ -52,7 +209,7 @@ export function SignInScreen() {
           </div>
 
           {authError && (
-            <p className="mt-4 text-sm text-[#C96D61]" role="alert">
+            <p className="mt-4 max-w-md text-sm text-[#C96D61]" role="alert">
               {authError}
             </p>
           )}

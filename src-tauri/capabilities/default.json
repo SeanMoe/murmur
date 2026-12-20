@@ -2,8 +2,11 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default desktop capabilities for Murmur",
+  "local": true,
   "windows": ["main"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "allow-set-ptt-binding",
+    "allow-get-ptt-status"
   ]
 }

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { initialsFor } from '../lib/constants';
 
 interface AvatarProps {
@@ -42,6 +42,11 @@ export function Avatar({
   className = '',
 }: AvatarProps) {
   const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [photoURL]);
+
   const showImage = Boolean(photoURL && !imgFailed);
 
   return (

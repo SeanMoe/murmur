@@ -54,7 +54,7 @@ import {
 } from './types/voiceSettings';
 
 function HearthWorkspace() {
-  const { authReady, user, profile, signOut, saveDisplayName } = useAuth();
+  const { authReady, user, profile, signOut, saveProfile } = useAuth();
   const [voiceSettings, setVoiceSettings] = useState<VoiceSettings>(() => loadVoiceSettings());
   const [voiceSettingsOpen, setVoiceSettingsOpen] = useState(false);
   const voice = useVoiceRoom(profile, voiceSettings);
@@ -565,7 +565,7 @@ function HearthWorkspace() {
         <EditProfileModal
           profile={profile}
           onClose={() => setEditProfileOpen(false)}
-          onSaveName={saveDisplayName}
+          onSaveProfile={saveProfile}
         />
       )}
 

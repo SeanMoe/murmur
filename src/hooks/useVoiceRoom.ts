@@ -18,6 +18,7 @@ import {
   VOICE_PEER_STALE_MS,
 } from '../lib/constants';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { isTauriDesktop, listenNativePttState, setNativePttBinding } from '../lib/tauri';
 import type { UserProfile, VoicePeerRecord, VoiceSignalRecord } from '../types/hearth';
 import {
   eventMatchesPttMods,
@@ -301,8 +302,31 @@ export function useVoiceRoom(
     settings.autoGainControl,
   ]);
 
-  // Push-to-talk key, combo, and mouse-button listeners while connected (tab-focused)
+  const setSpeakingForUid = useCallback((uid: string, isSpeaking: boolean) => {
+    setSpeakingMap((prev) => {
+      if (Boolean(prev[uid]) === isSpeaking) return prev;
+      return { ...prev, [uid]: isSpeaking };
+    });
+  }, []);
+
+  // Push-to-talk key, combo, and mouse-button listeners while connected.
+  // Inside the Tauri desktop wrapper, global OS-level events come from Rust (`ptt-state`)
+  // so PTT works unfocused, minimized, and inside full-screen games.
   useEffect(() => {
+    const isDesktop = isTauriDesktop();
+
+    const applyGateGainImmediate = (open: boolean) => {
+      const ctx = audioCtxRef.current;
+      const gate = gateGainRef.current;
+      if (!ctx || !gate) return;
+      const shouldOpen = open && !mutedRef.current && !deafenedRef.current;
+      gate.gain.setTargetAtTime(shouldOpen ? 1 : 0, ctx.currentTime, 0.006);
+      const me = profileRef.current;
+      if (me) {
+        setSpeakingForUid(me.uid, shouldOpen);
+      }
+    };
+
     if (!activeGroupId || settings.inputMode !== 'ptt') {
       pttActiveRef.current = false;
       setPttActive(false);
@@ -310,11 +334,19 @@ export function useVoiceRoom(
         window.clearTimeout(pttReleaseTimerRef.current);
         pttReleaseTimerRef.current = null;
       }
+      if (isDesktop) {
+        void setNativePttBinding('');
+      }
       return;
     }
 
     const { mods, trigger } = parsePttBinding(settings.pttKey);
-    if (!trigger) return;
+    if (!trigger) {
+      if (isDesktop) {
+        void setNativePttBinding('');
+      }
+      return;
+    }
     const isMouse = isMouseTrigger(trigger);
     const triggerMod = modifierFromCode(trigger);
 
@@ -332,6 +364,7 @@ export function useVoiceRoom(
       }
       pttActiveRef.current = true;
       setPttActive(true);
+      applyGateGainImmediate(true);
     };
 
     const releasePtt = () => {
@@ -340,6 +373,7 @@ export function useVoiceRoom(
       pttReleaseTimerRef.current = window.setTimeout(() => {
         pttActiveRef.current = false;
         setPttActive(false);
+        applyGateGainImmediate(false);
         pttReleaseTimerRef.current = null;
       }, settings.pttReleaseMs);
     };
@@ -351,7 +385,67 @@ export function useVoiceRoom(
       }
       pttActiveRef.current = false;
       setPttActive(false);
+      applyGateGainImmediate(false);
     };
+
+    if (isDesktop) {
+      let cancelled = false;
+      let unlisten: (() => void) | null = null;
+
+      void setNativePttBinding(settings.pttKey);
+      void listenNativePttState((active) => {
+        if (cancelled) return;
+        if (active) {
+          if (
+            document.hasFocus() &&
+            !isMouse &&
+            !triggerMod &&
+            mods.length === 0 &&
+            isTypingElement(document.activeElement)
+          ) {
+            return;
+          }
+          activatePtt();
+        } else {
+          releasePtt();
+        }
+      }).then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      });
+
+      // Prevent focused webview browser navigation (e.g. Mouse 4/5 back/forward) or Space button clicks
+      const preventFocusedSpace = (e: KeyboardEvent) => {
+        if (!isMouse && trigger === 'Space' && e.code === 'Space' && !isTypingElement(e.target)) {
+          if (eventMatchesPttMods(mods, e)) e.preventDefault();
+        }
+      };
+      const preventFocusedMouse = (e: MouseEvent) => {
+        if (!isMouse) return;
+        const btn = mouseTriggerFromButton(e.button);
+        if (btn === trigger && (btn === 'Mouse3' || btn === 'Mouse4' || btn === 'Mouse1')) {
+          e.preventDefault();
+        }
+      };
+
+      window.addEventListener('keydown', preventFocusedSpace);
+      window.addEventListener('mousedown', preventFocusedMouse);
+      window.addEventListener('mouseup', preventFocusedMouse);
+      window.addEventListener('auxclick', preventFocusedMouse);
+
+      return () => {
+        cancelled = true;
+        unlisten?.();
+        window.removeEventListener('keydown', preventFocusedSpace);
+        window.removeEventListener('mousedown', preventFocusedMouse);
+        window.removeEventListener('mouseup', preventFocusedMouse);
+        window.removeEventListener('auxclick', preventFocusedMouse);
+        void setNativePttBinding('');
+      };
+    }
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (isMouse || e.repeat) return;
@@ -422,7 +516,7 @@ export function useVoiceRoom(
       window.removeEventListener('blur', forceDeactivate);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [activeGroupId, settings.inputMode, settings.pttKey, settings.pttReleaseMs]);
+  }, [activeGroupId, settings.inputMode, settings.pttKey, settings.pttReleaseMs, setSpeakingForUid]);
 
   // Mount hidden container for remote WebRTC audio elements
   useEffect(() => {
@@ -435,13 +529,6 @@ export function useVoiceRoom(
       host.remove();
       audioHostRef.current = null;
     };
-  }, []);
-
-  const setSpeakingForUid = useCallback((uid: string, isSpeaking: boolean) => {
-    setSpeakingMap((prev) => {
-      if (Boolean(prev[uid]) === isSpeaking) return prev;
-      return { ...prev, [uid]: isSpeaking };
-    });
   }, []);
 
   const closePeerConnection = useCallback((remoteUid: string) => {
