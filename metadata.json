@@ -1,0 +1,6 @@
+{
+  "name": "Hearth",
+  "description": "Minimalist group chat and silent always-on voice rooms for close friends, without servers or noisy notifications.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

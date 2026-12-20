@@ -1,0 +1,26 @@
+[package]
+name = "murmur"
+version = "0.1.0"
+description = "Lightweight Tauri v2 desktop wrapper for Murmur with global push-to-talk"
+authors = ["Murmur"]
+edition = "2021"
+
+[lib]
+name = "murmur_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rdev = "0.5"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = 3
+strip = true

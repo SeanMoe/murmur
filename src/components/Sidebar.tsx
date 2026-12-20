@@ -1,0 +1,400 @@
+import {
+  Check,
+  Copy,
+  HeadphoneOff,
+  Headphones,
+  LogOut,
+  Mic,
+  MicOff,
+  PhoneOff,
+  Plus,
+  SlidersHorizontal,
+  Users,
+  Volume2,
+  X,
+} from 'lucide-react';
+import { useState } from 'react';
+import { formatVoiceDuration } from '../lib/constants';
+import type { ActiveView, UserGroupIndex, UserProfile, VoicePeerRecord } from '../types/hearth';
+import { Avatar } from './Avatar';
+
+interface SidebarProps {
+  profile: UserProfile;
+  activeView: ActiveView;
+  groups: UserGroupIndex[];
+  dms: UserGroupIndex[];
+  profilesMap: Record<string, UserProfile>;
+  pendingIncomingCount: number;
+  voiceActiveGroupId: string | null;
+  voiceActiveGroupName: string;
+  voiceMuted: boolean;
+  voiceDeafened: boolean;
+  voiceElapsedSeconds: number;
+  voicePeersByGroup: Record<string, VoicePeerRecord[]>;
+  onSelectFriends: () => void;
+  onSelectGroup: (groupId: string) => void;
+  onOpenCreateGroup: () => void;
+  onOpenEditProfile: () => void;
+  onOpenVoiceSettings: () => void;
+  onToggleMute: () => void;
+  onToggleDeafen: () => void;
+  onLeaveVoice: () => void;
+  onSignOut: () => void;
+  mobileOpen: boolean;
+  onCloseMobile: () => void;
+}
+
+export function Sidebar({
+  profile,
+  activeView,
+  groups,
+  dms,
+  profilesMap,
+  pendingIncomingCount,
+  voiceActiveGroupId,
+  voiceActiveGroupName,
+  voiceMuted,
+  voiceDeafened,
+  voiceElapsedSeconds,
+  voicePeersByGroup,
+  onSelectFriends,
+  onSelectGroup,
+  onOpenCreateGroup,
+  onOpenEditProfile,
+  onOpenVoiceSettings,
+  onToggleMute,
+  onToggleDeafen,
+  onLeaveVoice,
+  onSignOut,
+  mobileOpen,
+  onCloseMobile,
+}: SidebarProps) {
+  const [copiedCode, setCopiedCode] = useState(false);
+
+  const handleCopyCode = async () => {
+    try {
+      await navigator.clipboard.writeText(profile.friendCode);
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 1800);
+    } catch {
+      // Ignore clipboard failures
+    }
+  };
+
+  const sidebarContent = (
+    <aside className="flex h-full w-[264px] shrink-0 flex-col border-r border-[rgba(255,248,240,0.08)] bg-[#1E1C1A] text-[#EAE6E1]">
+      {/* Brand Header */}
+      <div className="flex h-14 shrink-0 items-center justify-between border-b border-[rgba(255,248,240,0.08)] px-4">
+        <span className="font-display text-lg font-semibold tracking-tight text-[#EAE6E1] whitespace-nowrap shrink-0">
+          Murmur
+        </span>
+        <button
+          type="button"
+          onClick={onCloseMobile}
+          className="rounded-lg p-1.5 text-[#9E9890] transition-colors hover:bg-[#262422] hover:text-[#EAE6E1] lg:hidden"
+          aria-label="Close navigation"
+        >
+          <X className="h-4 w-4" />
+        </button>
+      </div>
+
+      {/* Primary Navigation & Lists */}
+      <nav className="hearth-scroll flex-1 overflow-y-auto px-2.5 py-3" aria-label="Workspace">
+        <button
+          type="button"
+          onClick={() => {
+            onSelectFriends();
+            onCloseMobile();
+          }}
+          className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-sm font-medium transition-colors whitespace-nowrap ${
+            activeView.kind === 'friends'
+              ? 'bg-[#262422] text-[#EAE6E1]'
+              : 'text-[#9E9890] hover:bg-[#262422]/70 hover:text-[#EAE6E1]'
+          }`}
+        >
+          <span className="flex items-center gap-2.5">
+            <Users className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>Friends</span>
+          </span>
+          {pendingIncomingCount > 0 && (
+            <span className="font-mono text-xs tabular-nums text-[#7B8FA1]">
+              {pendingIncomingCount}
+            </span>
+          )}
+        </button>
+
+        {/* Named Group Chats */}
+        <div className="mt-5">
+          <div className="flex items-center justify-between px-2.5 pb-1.5">
+            <span className="text-xs font-medium text-[#76716A]">Groups</span>
+            <button
+              type="button"
+              onClick={onOpenCreateGroup}
+              className="rounded-md p-1 text-[#9E9890] transition-colors hover:bg-[#262422] hover:text-[#EAE6E1]"
+              aria-label="Create new group"
+              title="New group"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          {groups.length === 0 ? (
+            <button
+              type="button"
+              onClick={onOpenCreateGroup}
+              className="mt-0.5 flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs text-[#76716A] transition-colors hover:bg-[#262422]/60 hover:text-[#9E9890]"
+            >
+              <Plus className="h-3.5 w-3.5 shrink-0" />
+              <span>Start your first group</span>
+            </button>
+          ) : (
+            <ul className="space-y-0.5">
+              {groups.map((group) => {
+                const isActive = activeView.kind === 'group' && activeView.groupId === group.groupId;
+                const voicePeers = voicePeersByGroup[group.groupId] || [];
+                const voiceCount = voicePeers.length;
+                return (
+                  <li key={group.groupId}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSelectGroup(group.groupId);
+                        onCloseMobile();
+                      }}
+                      className={`group flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
+                        isActive
+                          ? 'bg-[#262422] text-[#EAE6E1]'
+                          : 'text-[#9E9890] hover:bg-[#262422]/70 hover:text-[#EAE6E1]'
+                      }`}
+                    >
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-sm font-medium">{group.name}</span>
+                        {group.lastMessagePreview && (
+                          <span className="block truncate text-[11px] text-[#76716A]">
+                            {group.lastMessagePreview}
+                          </span>
+                        )}
+                      </span>
+                      {voiceCount > 0 && (
+                        <span
+                          className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] tabular-nums text-[#6E9E87]"
+                          title={`${voiceCount} in voice`}
+                        >
+                          <Volume2 className="h-3 w-3" aria-hidden="true" />
+                          <span>{voiceCount}</span>
+                        </span>
+                      )}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+
+        {/* Direct Messages */}
+        <div className="mt-5">
+          <div className="px-2.5 pb-1.5">
+            <span className="text-xs font-medium text-[#76716A]">Direct messages</span>
+          </div>
+
+          {dms.length === 0 ? (
+            <p className="px-2.5 py-1.5 text-xs text-[#76716A]">
+              Message a friend from Friends
+            </p>
+          ) : (
+            <ul className="space-y-0.5">
+              {dms.map((dm) => {
+                const isActive = activeView.kind === 'group' && activeView.groupId === dm.groupId;
+                const otherProfile = profilesMap[dm.otherUid];
+                const label = otherProfile?.displayName || dm.name;
+                const voiceCount = (voicePeersByGroup[dm.groupId] || []).length;
+                return (
+                  <li key={dm.groupId}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSelectGroup(dm.groupId);
+                        onCloseMobile();
+                      }}
+                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
+                        isActive
+                          ? 'bg-[#262422] text-[#EAE6E1]'
+                          : 'text-[#9E9890] hover:bg-[#262422]/70 hover:text-[#EAE6E1]'
+                      }`}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <Avatar name={label} photoURL={otherProfile?.photoURL} size="xs" />
+                        <span className="truncate text-sm font-medium">{label}</span>
+                      </span>
+                      {voiceCount > 0 && (
+                        <span
+                          className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] tabular-nums text-[#6E9E87]"
+                          title={`${voiceCount} in voice`}
+                        >
+                          <Volume2 className="h-3 w-3" aria-hidden="true" />
+                        </span>
+                      )}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      </nav>
+
+      {/* Docked Active Voice Bar (only visible while connected) */}
+      {voiceActiveGroupId && (
+        <div className="shrink-0 border-t border-[rgba(255,248,240,0.08)] bg-[#191816] px-3 py-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                onSelectGroup(voiceActiveGroupId);
+                onCloseMobile();
+              }}
+              className="min-w-0 flex-1 text-left"
+            >
+              <span className="flex items-center gap-1.5 text-xs font-medium text-[#6E9E87]">
+                <Volume2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span className="truncate">In voice</span>
+                <span aria-hidden="true" className="text-[#76716A]">
+                  ·
+                </span>
+                <span className="font-mono text-[11px] tabular-nums text-[#9E9890]">
+                  {formatVoiceDuration(voiceElapsedSeconds)}
+                </span>
+              </span>
+              <span className="mt-0.5 block truncate text-xs text-[#9E9890]">
+                {voiceActiveGroupName}
+              </span>
+            </button>
+            <div className="flex shrink-0 items-center gap-0.5">
+              <button
+                type="button"
+                onClick={onOpenVoiceSettings}
+                className="rounded-lg p-1.5 text-[#9E9890] transition-colors hover:bg-[#262422] hover:text-[#EAE6E1]"
+                aria-label="Voice settings"
+                title="Voice settings"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={onLeaveVoice}
+                className="rounded-lg p-1.5 text-[#C96D61] transition-colors hover:bg-[#C96D61]/15"
+                aria-label="Leave voice"
+                title="Leave voice"
+              >
+                <PhoneOff className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+          <div className="mt-2 grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={onToggleMute}
+              className={`flex h-8 items-center justify-center gap-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                voiceMuted
+                  ? 'bg-[#C96D61]/15 text-[#C96D61] hover:bg-[#C96D61]/25'
+                  : 'bg-[#262422] text-[#EAE6E1] hover:bg-[#2D2A27]'
+              }`}
+              title="Toggle mute (M)"
+            >
+              {voiceMuted ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+              <span>{voiceMuted ? 'Muted' : 'Mute'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onToggleDeafen}
+              className={`flex h-8 items-center justify-center gap-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                voiceDeafened
+                  ? 'bg-[#C96D61]/15 text-[#C96D61] hover:bg-[#C96D61]/25'
+                  : 'bg-[#262422] text-[#EAE6E1] hover:bg-[#2D2A27]'
+              }`}
+              title="Toggle deafen (D)"
+            >
+              {voiceDeafened ? (
+                <HeadphoneOff className="h-3.5 w-3.5" />
+              ) : (
+                <Headphones className="h-3.5 w-3.5" />
+              )}
+              <span>{voiceDeafened ? 'Deafened' : 'Deafen'}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* User Account Footer */}
+      <div className="flex shrink-0 items-center justify-between gap-2 border-t border-[rgba(255,248,240,0.08)] px-3 py-2.5">
+        <button
+          type="button"
+          onClick={onOpenEditProfile}
+          className="flex min-w-0 flex-1 items-center gap-2.5 rounded-lg p-1 text-left transition-colors hover:bg-[#262422]"
+          title="Edit profile"
+        >
+          <Avatar name={profile.displayName} photoURL={profile.photoURL} size="sm" />
+          <span className="min-w-0">
+            <span className="block truncate text-sm font-medium text-[#EAE6E1]">
+              {profile.displayName}
+            </span>
+            <span className="block truncate font-mono text-[11px] tabular-nums text-[#76716A]">
+              {profile.friendCode}
+            </span>
+          </span>
+        </button>
+
+        <div className="flex shrink-0 items-center gap-0.5">
+          <button
+            type="button"
+            onClick={onOpenVoiceSettings}
+            className="rounded-lg p-1.5 text-[#9E9890] transition-colors hover:bg-[#262422] hover:text-[#EAE6E1]"
+            aria-label="Voice settings"
+            title="Voice settings"
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleCopyCode()}
+            className="rounded-lg p-1.5 text-[#9E9890] transition-colors hover:bg-[#262422] hover:text-[#EAE6E1]"
+            aria-label="Copy friend code"
+            title={copiedCode ? 'Copied friend code' : 'Copy friend code'}
+          >
+            {copiedCode ? (
+              <Check className="h-3.5 w-3.5 text-[#6E9E87]" />
+            ) : (
+              <Copy className="h-3.5 w-3.5" />
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={onSignOut}
+            className="rounded-lg p-1.5 text-[#9E9890] transition-colors hover:bg-[#262422] hover:text-[#EAE6E1]"
+            aria-label="Sign out"
+            title="Sign out"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+    </aside>
+  );
+
+  return (
+    <>
+      <div className="hidden h-full lg:flex">{sidebarContent}</div>
+      {mobileOpen && (
+        <div className="fixed inset-0 z-40 flex lg:hidden">
+          <div
+            className="fixed inset-0 bg-black/60 backdrop-blur-[1px]"
+            onClick={onCloseMobile}
+            aria-hidden="true"
+          />
+          <div className="relative z-10 h-full">{sidebarContent}</div>
+        </div>
+      )}
+    </>
+  );
+}
