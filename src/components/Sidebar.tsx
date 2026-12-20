@@ -1,4 +1,5 @@
 import {
+  ArrowDownToLine,
   Check,
   Copy,
   HeadphoneOff,
@@ -15,6 +16,7 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import { formatVoiceDuration } from '../lib/constants';
+import type { AppUpdaterState } from '../hooks/useAppUpdater';
 import type { ActiveView, UserGroupIndex, UserProfile, VoicePeerRecord } from '../types/hearth';
 import { Avatar } from './Avatar';
 
@@ -40,6 +42,7 @@ interface SidebarProps {
   onToggleDeafen: () => void;
   onLeaveVoice: () => void;
   onSignOut: () => void;
+  updater?: AppUpdaterState;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
@@ -66,6 +69,7 @@ export function Sidebar({
   onToggleDeafen,
   onLeaveVoice,
   onSignOut,
+  updater,
   mobileOpen,
   onCloseMobile,
 }: SidebarProps) {
@@ -323,6 +327,60 @@ export function Sidebar({
               <span>{voiceDeafened ? 'Deafened' : 'Deafen'}</span>
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Desktop Auto-Update Banner (only visible when a newer GitHub Release exists) */}
+      {updater && updater.availableVersion && !updater.dismissed && (
+        <div className="shrink-0 border-t border-[rgba(255,248,240,0.08)] bg-[#191816] px-3 py-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-1.5 text-xs font-medium text-[#EAE6E1]">
+              <ArrowDownToLine className="h-3.5 w-3.5 shrink-0 text-[#6E9E87]" aria-hidden="true" />
+              <span className="truncate">
+                {updater.status === 'downloading'
+                  ? updater.progressPercent !== null
+                    ? `Updating ${updater.progressPercent}%…`
+                    : 'Downloading update…'
+                  : updater.status === 'installing'
+                    ? 'Installing update…'
+                    : `Update v${updater.availableVersion}`}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              {(updater.status === 'available' || updater.status === 'error') && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void updater.installUpdate()}
+                    className="rounded-md bg-[#6E9E87]/20 px-2 py-0.5 text-[11px] font-medium text-[#8EC2A8] transition-colors hover:bg-[#6E9E87]/30 whitespace-nowrap"
+                  >
+                    {updater.status === 'error' ? 'Retry' : 'Install'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={updater.dismiss}
+                    className="rounded-md p-0.5 text-[#76716A] transition-colors hover:bg-[#262422] hover:text-[#EAE6E1]"
+                    aria-label="Dismiss update notification"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+          {updater.status === 'downloading' && updater.progressPercent !== null && (
+            <div className="mt-2 h-1 w-full overflow-hidden rounded-full bg-[#262422]">
+              <div
+                className="h-full bg-[#6E9E87] transition-[width] duration-150"
+                style={{ width: `${updater.progressPercent}%` }}
+              />
+            </div>
+          )}
+          {updater.error && (
+            <p className="mt-1 truncate text-[11px] text-[#C96D61]" title={updater.error}>
+              {updater.error}
+            </p>
+          )}
         </div>
       )}
 

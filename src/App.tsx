@@ -16,6 +16,7 @@ import { GroupChatView } from './components/GroupChatView';
 import { Sidebar } from './components/Sidebar';
 import { SignInScreen } from './components/SignInScreen';
 import { VoiceSettingsModal } from './components/VoiceSettingsModal';
+import { useAppUpdater } from './hooks/useAppUpdater';
 import { FirebaseProvider, useAuth } from './hooks/useAuth';
 import { useVoiceRoom } from './hooks/useVoiceRoom';
 import { VOICE_PEER_STALE_MS, type EmojiKey } from './lib/constants';
@@ -58,6 +59,7 @@ function HearthWorkspace() {
   const [voiceSettings, setVoiceSettings] = useState<VoiceSettings>(() => loadVoiceSettings());
   const [voiceSettingsOpen, setVoiceSettingsOpen] = useState(false);
   const voice = useVoiceRoom(profile, voiceSettings);
+  const updater = useAppUpdater();
 
   const handleVoiceSettingsChange = useCallback((next: VoiceSettings) => {
     setVoiceSettings(next);
@@ -483,6 +485,7 @@ function HearthWorkspace() {
         onToggleDeafen={() => void voice.toggleDeafen()}
         onLeaveVoice={() => void voice.leaveVoice()}
         onSignOut={() => void handleSignOut()}
+        updater={updater}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
