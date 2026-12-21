@@ -1,7 +1,19 @@
-import { Copy, LogOut, MessageSquare, Pencil, Plus, User, UserPlus, Volume2, X } from 'lucide-react';
+import {
+  Check,
+  Clock,
+  Copy,
+  LogOut,
+  MessageSquare,
+  Pencil,
+  Plus,
+  User,
+  UserPlus,
+  Volume2,
+  X,
+} from 'lucide-react';
 import { useState, type FormEvent } from 'react';
-import { SCHEMA_LIMITS } from '../lib/constants';
-import type { GroupRecord, UserProfile } from '../types/hearth';
+import { pairIdFor, SCHEMA_LIMITS } from '../lib/constants';
+import type { FriendshipRecord, GroupRecord, UserProfile } from '../types/hearth';
 import { Avatar } from './Avatar';
 import { useContextMenu, type ContextMenuEntry } from './ContextMenu';
 
@@ -11,6 +23,7 @@ interface GroupDetailsDrawerProps {
   group: GroupRecord;
   members: UserProfile[];
   friends: UserProfile[];
+  friendships: FriendshipRecord[];
   voicePeerUids: Set<string>;
   onClose: () => void;
   onRename: (nextName: string) => Promise<void>;
@@ -18,6 +31,8 @@ interface GroupDetailsDrawerProps {
   onLeaveGroup: () => Promise<void>;
   onMessageMember: (member: UserProfile) => void;
   onStartGroupWithMember: (memberUid: string) => void;
+  onSendFriendRequestToMember: (member: UserProfile) => void;
+  onAcceptFriendRequest: (pairId: string, memberName: string) => void;
   onOpenEditProfile: () => void;
 }
 
@@ -27,6 +42,7 @@ export function GroupDetailsDrawer({
   group,
   members,
   friends,
+  friendships,
   voicePeerUids,
   onClose,
   onRename,
@@ -34,6 +50,8 @@ export function GroupDetailsDrawer({
   onLeaveGroup,
   onMessageMember,
   onStartGroupWithMember,
+  onSendFriendRequestToMember,
+  onAcceptFriendRequest,
   onOpenEditProfile,
 }: GroupDetailsDrawerProps) {
   const [editingName, setEditingName] = useState(false);
@@ -171,6 +189,15 @@ export function GroupDetailsDrawer({
             {members.map((member) => {
               const inVoice = voicePeerUids.has(member.uid);
               const isMe = member.uid === currentUserUid;
+              const pairId = pairIdFor(currentUserUid, member.uid);
+              const friendship = friendships.find((f) => f.pairId === pairId);
+              const isAcceptedFriend = friendship?.status === 'accepted';
+              const isIncomingRequest =
+                friendship?.status === 'pending' && friendship.recipientId === currentUserUid;
+              const isOutgoingRequest =
+                friendship?.status === 'pending' && friendship.requesterId === currentUserUid;
+              const hasFriendCode = Boolean(member.friendCode && member.friendCode !== '—');
+
               return (
                 <li
                   key={member.uid}
@@ -182,7 +209,7 @@ export function GroupDetailsDrawer({
                             icon: <User className="h-3.5 w-3.5" />,
                             onSelect: onOpenEditProfile,
                           },
-                          ...(member.friendCode && member.friendCode !== '—'
+                          ...(hasFriendCode
                             ? [
                                 {
                                   label: 'Copy my friend code',
@@ -197,17 +224,46 @@ export function GroupDetailsDrawer({
                             : []),
                         ]
                       : [
-                          {
-                            label: 'Message',
-                            icon: <MessageSquare className="h-3.5 w-3.5" />,
-                            onSelect: () => onMessageMember(member),
-                          },
-                          {
-                            label: `Start group with ${member.displayName}`,
-                            icon: <Plus className="h-3.5 w-3.5" />,
-                            onSelect: () => onStartGroupWithMember(member.uid),
-                          },
-                          ...(member.friendCode && member.friendCode !== '—'
+                          ...(isAcceptedFriend
+                            ? [
+                                {
+                                  label: 'Message',
+                                  icon: <MessageSquare className="h-3.5 w-3.5" />,
+                                  onSelect: () => onMessageMember(member),
+                                },
+                                {
+                                  label: `Start group with ${member.displayName}`,
+                                  icon: <Plus className="h-3.5 w-3.5" />,
+                                  onSelect: () => onStartGroupWithMember(member.uid),
+                                },
+                              ]
+                            : isIncomingRequest
+                              ? [
+                                  {
+                                    label: 'Accept friend request',
+                                    icon: <Check className="h-3.5 w-3.5" />,
+                                    onSelect: () => onAcceptFriendRequest(pairId, member.displayName),
+                                  },
+                                ]
+                              : isOutgoingRequest
+                                ? [
+                                    {
+                                      label: 'Friend request pending',
+                                      icon: <Clock className="h-3.5 w-3.5" />,
+                                      disabled: true,
+                                      onSelect: () => undefined,
+                                    },
+                                  ]
+                                : hasFriendCode
+                                  ? [
+                                      {
+                                        label: 'Add friend',
+                                        icon: <UserPlus className="h-3.5 w-3.5" />,
+                                        onSelect: () => onSendFriendRequestToMember(member),
+                                      },
+                                    ]
+                                  : []),
+                          ...(hasFriendCode
                             ? [
                                 { type: 'separator' as const },
                                 {

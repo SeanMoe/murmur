@@ -36,6 +36,7 @@ import {
   type EmojiKey,
 } from '../lib/constants';
 import type {
+  FriendshipRecord,
   GroupRecord,
   MessageRecord,
   ReactionRecord,
@@ -53,6 +54,7 @@ interface GroupChatViewProps {
   displayTitle: string;
   members: UserProfile[];
   friends: UserProfile[];
+  friendships: FriendshipRecord[];
   messages: MessageRecord[];
   reactions: ReactionRecord[];
   loadingMessages: boolean;
@@ -78,6 +80,8 @@ interface GroupChatViewProps {
   onOpenEditProfile: () => void;
   onMessageMember: (member: UserProfile) => void;
   onStartGroupWithMember: (memberUid: string) => void;
+  onSendFriendRequestToMember: (member: UserProfile) => void;
+  onAcceptFriendRequest: (pairId: string, memberName: string) => void;
   onRenameGroup: (nextName: string) => Promise<void>;
   onAddFriendToGroup: (friendUid: string) => Promise<void>;
   onLeaveGroup: () => Promise<void>;
@@ -102,6 +106,7 @@ export function GroupChatView({
   displayTitle,
   members,
   friends,
+  friendships,
   messages,
   reactions,
   loadingMessages,
@@ -127,6 +132,8 @@ export function GroupChatView({
   onOpenEditProfile,
   onMessageMember,
   onStartGroupWithMember,
+  onSendFriendRequestToMember,
+  onAcceptFriendRequest,
   onRenameGroup,
   onAddFriendToGroup,
   onLeaveGroup,
@@ -1004,6 +1011,7 @@ export function GroupChatView({
           group={group}
           members={members}
           friends={friends}
+          friendships={friendships}
           voicePeerUids={voicePeerUidSet}
           onClose={onToggleDetails}
           onRename={onRenameGroup}
@@ -1011,6 +1019,8 @@ export function GroupChatView({
           onLeaveGroup={onLeaveGroup}
           onMessageMember={onMessageMember}
           onStartGroupWithMember={onStartGroupWithMember}
+          onSendFriendRequestToMember={onSendFriendRequestToMember}
+          onAcceptFriendRequest={onAcceptFriendRequest}
           onOpenEditProfile={onOpenEditProfile}
         />
       </div>
@@ -1029,6 +1039,7 @@ export function GroupChatView({
               group={group}
               members={members}
               friends={friends}
+              friendships={friendships}
               voicePeerUids={voicePeerUidSet}
               onClose={onToggleDetails}
               onRename={onRenameGroup}
@@ -1036,6 +1047,8 @@ export function GroupChatView({
               onLeaveGroup={onLeaveGroup}
               onMessageMember={onMessageMember}
               onStartGroupWithMember={onStartGroupWithMember}
+              onSendFriendRequestToMember={onSendFriendRequestToMember}
+              onAcceptFriendRequest={onAcceptFriendRequest}
               onOpenEditProfile={onOpenEditProfile}
             />
           </div>

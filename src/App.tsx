@@ -89,6 +89,14 @@ function HearthWorkspace() {
     groupId: string;
     groupName: string;
   } | null>(null);
+  const [toast, setToast] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const showToast = useCallback((text: string, ok = true) => {
+    setToast({ ok, text });
+    window.setTimeout(() => {
+      setToast((prev) => (prev?.text === text ? null : prev));
+    }, 3200);
+  }, []);
 
   const [friendships, setFriendships] = useState<FriendshipRecord[]>([]);
   const [userGroups, setUserGroups] = useState<UserGroupIndex[]>([]);
@@ -377,10 +385,39 @@ function HearthWorkspace() {
   const handleMessageFriend = useCallback(
     async (friend: UserProfile) => {
       if (!uid) return;
-      const dmGroupId = await openOrCreateDm(uid, friend.uid, friend.displayName, userGroups);
-      setActiveView({ kind: 'group', groupId: dmGroupId });
+      try {
+        const dmGroupId = await openOrCreateDm(uid, friend.uid, friend.displayName, userGroups);
+        setActiveView({ kind: 'group', groupId: dmGroupId });
+      } catch {
+        showToast(`Add ${friend.displayName} as a friend first to direct message them.`, false);
+      }
     },
-    [uid, userGroups],
+    [uid, userGroups, showToast],
+  );
+
+  const handleSendFriendRequestToMember = useCallback(
+    async (member: UserProfile) => {
+      if (!uid) return;
+      try {
+        const result = await sendFriendRequestByCode(uid, member.friendCode, friendships);
+        showToast(result.message, result.ok);
+      } catch {
+        showToast(`Could not send friend request to ${member.displayName}.`, false);
+      }
+    },
+    [uid, friendships, showToast],
+  );
+
+  const handleAcceptFriendRequestFromMenu = useCallback(
+    async (pairId: string, memberName: string) => {
+      try {
+        await acceptFriendRequest(pairId);
+        showToast(`You are now friends with ${memberName}.`, true);
+      } catch {
+        showToast(`Could not accept friend request from ${memberName}.`, false);
+      }
+    },
+    [showToast],
   );
 
   const handleRenameGroup = useCallback(
@@ -565,6 +602,7 @@ function HearthWorkspace() {
           displayTitle={activeGroupDisplayTitle}
           members={activeGroupMembers}
           friends={acceptedFriends}
+          friendships={friendships}
           messages={messages}
           reactions={reactions}
           loadingMessages={loadingMessages}
@@ -597,6 +635,10 @@ function HearthWorkspace() {
             setCreateGroupInitialUid(memberUid);
             setCreateGroupOpen(true);
           }}
+          onSendFriendRequestToMember={(member) => void handleSendFriendRequestToMember(member)}
+          onAcceptFriendRequest={(pairId, memberName) =>
+            void handleAcceptFriendRequestFromMenu(pairId, memberName)
+          }
           onRenameGroup={handleRenameGroup}
           onAddFriendToGroup={handleAddFriendToGroup}
           onLeaveGroup={handleLeaveGroup}
@@ -677,6 +719,18 @@ function HearthWorkspace() {
               </button>
             </div>
           </div>
+        </div>
+      )}
+      {toast && (
+        <div
+          role="status"
+          className={`fixed bottom-5 right-5 z-[90] rounded-xl border px-4 py-2.5 text-xs font-medium shadow-xl shadow-black/50 ${
+            toast.ok
+              ? 'border-[rgba(255,248,240,0.12)] bg-[#1E1C1A] text-[#EAE6E1]'
+              : 'border-[#C96D61]/35 bg-[#1E1C1A] text-[#E5A39B]'
+          }`}
+        >
+          {toast.text}
         </div>
       )}
     </div>
