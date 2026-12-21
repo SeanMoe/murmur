@@ -1,11 +1,13 @@
-import { LogOut, Pencil, UserPlus, Volume2, X } from 'lucide-react';
+import { Copy, LogOut, MessageSquare, Pencil, Plus, User, UserPlus, Volume2, X } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 import { SCHEMA_LIMITS } from '../lib/constants';
 import type { GroupRecord, UserProfile } from '../types/hearth';
 import { Avatar } from './Avatar';
+import { useContextMenu, type ContextMenuEntry } from './ContextMenu';
 
 interface GroupDetailsDrawerProps {
   open: boolean;
+  currentUserUid: string;
   group: GroupRecord;
   members: UserProfile[];
   friends: UserProfile[];
@@ -14,10 +16,14 @@ interface GroupDetailsDrawerProps {
   onRename: (nextName: string) => Promise<void>;
   onAddFriend: (friendUid: string) => Promise<void>;
   onLeaveGroup: () => Promise<void>;
+  onMessageMember: (member: UserProfile) => void;
+  onStartGroupWithMember: (memberUid: string) => void;
+  onOpenEditProfile: () => void;
 }
 
 export function GroupDetailsDrawer({
   open,
+  currentUserUid,
   group,
   members,
   friends,
@@ -26,12 +32,16 @@ export function GroupDetailsDrawer({
   onRename,
   onAddFriend,
   onLeaveGroup,
+  onMessageMember,
+  onStartGroupWithMember,
+  onOpenEditProfile,
 }: GroupDetailsDrawerProps) {
   const [editingName, setEditingName] = useState(false);
   const [draftName, setDraftName] = useState(group.name);
   const [saving, setSaving] = useState(false);
   const [addingUid, setAddingUid] = useState<string | null>(null);
   const [confirmLeave, setConfirmLeave] = useState(false);
+  const { openMenu } = useContextMenu();
 
   if (!open) return null;
 
@@ -160,10 +170,61 @@ export function GroupDetailsDrawer({
           <ul className="mt-2 space-y-1">
             {members.map((member) => {
               const inVoice = voicePeerUids.has(member.uid);
+              const isMe = member.uid === currentUserUid;
               return (
                 <li
                   key={member.uid}
-                  className="flex items-center justify-between gap-2 rounded-lg px-1.5 py-1.5"
+                  onContextMenu={(e) => {
+                    const items: ContextMenuEntry[] = isMe
+                      ? [
+                          {
+                            label: 'Edit profile',
+                            icon: <User className="h-3.5 w-3.5" />,
+                            onSelect: onOpenEditProfile,
+                          },
+                          ...(member.friendCode && member.friendCode !== '—'
+                            ? [
+                                {
+                                  label: 'Copy my friend code',
+                                  icon: <Copy className="h-3.5 w-3.5" />,
+                                  onSelect: () => {
+                                    void navigator.clipboard
+                                      ?.writeText(member.friendCode)
+                                      .catch(() => undefined);
+                                  },
+                                },
+                              ]
+                            : []),
+                        ]
+                      : [
+                          {
+                            label: 'Message',
+                            icon: <MessageSquare className="h-3.5 w-3.5" />,
+                            onSelect: () => onMessageMember(member),
+                          },
+                          {
+                            label: `Start group with ${member.displayName}`,
+                            icon: <Plus className="h-3.5 w-3.5" />,
+                            onSelect: () => onStartGroupWithMember(member.uid),
+                          },
+                          ...(member.friendCode && member.friendCode !== '—'
+                            ? [
+                                { type: 'separator' as const },
+                                {
+                                  label: 'Copy friend code',
+                                  icon: <Copy className="h-3.5 w-3.5" />,
+                                  onSelect: () => {
+                                    void navigator.clipboard
+                                      ?.writeText(member.friendCode)
+                                      .catch(() => undefined);
+                                  },
+                                },
+                              ]
+                            : []),
+                        ];
+                    openMenu(e, items);
+                  }}
+                  className="flex items-center justify-between gap-2 rounded-lg px-1.5 py-1.5 transition-colors hover:bg-[#262422]/60"
                 >
                   <span className="flex min-w-0 items-center gap-2.5">
                     <Avatar name={member.displayName} photoURL={member.photoURL} size="sm" />

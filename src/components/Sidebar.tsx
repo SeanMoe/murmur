@@ -5,12 +5,15 @@ import {
   HeadphoneOff,
   Headphones,
   LogOut,
+  MessageSquare,
   Mic,
   MicOff,
   Palette,
+  Pencil,
   PhoneOff,
   Plus,
   SlidersHorizontal,
+  User,
   Users,
   Volume2,
   X,
@@ -21,6 +24,7 @@ import type { AppTheme } from '../lib/theme';
 import type { AppUpdaterState } from '../hooks/useAppUpdater';
 import type { ActiveView, UserGroupIndex, UserProfile, VoicePeerRecord } from '../types/hearth';
 import { Avatar } from './Avatar';
+import { useContextMenu, type ContextMenuEntry } from './ContextMenu';
 
 interface SidebarProps {
   profile: UserProfile;
@@ -43,6 +47,10 @@ interface SidebarProps {
   onToggleMute: () => void;
   onToggleDeafen: () => void;
   onLeaveVoice: () => void;
+  onJoinVoiceForGroup: (groupId: string, groupName: string) => void;
+  onRequestRenameGroup: (groupId: string) => void;
+  onRequestLeaveGroup: (groupId: string, groupName: string) => void;
+  onStartGroupWithFriend: (friendUid: string) => void;
   onSignOut: () => void;
   theme: AppTheme;
   onToggleTheme: () => void;
@@ -72,6 +80,10 @@ export function Sidebar({
   onToggleMute,
   onToggleDeafen,
   onLeaveVoice,
+  onJoinVoiceForGroup,
+  onRequestRenameGroup,
+  onRequestLeaveGroup,
+  onStartGroupWithFriend,
   onSignOut,
   theme,
   onToggleTheme,
@@ -80,6 +92,11 @@ export function Sidebar({
   onCloseMobile,
 }: SidebarProps) {
   const [copiedCode, setCopiedCode] = useState(false);
+  const { openMenu } = useContextMenu();
+
+  const copyText = (text: string) => {
+    void navigator.clipboard?.writeText(text).catch(() => undefined);
+  };
 
   const handleCopyCode = async () => {
     try {
@@ -196,6 +213,7 @@ export function Sidebar({
             <ul className="space-y-0.5">
               {groups.map((group) => {
                 const isActive = activeView.kind === 'group' && activeView.groupId === group.groupId;
+                const isVoiceHere = voiceActiveGroupId === group.groupId;
                 const voicePeers = voicePeersByGroup[group.groupId] || [];
                 const voiceCount = voicePeers.length;
                 return (
@@ -205,6 +223,50 @@ export function Sidebar({
                       onClick={() => {
                         onSelectGroup(group.groupId);
                         onCloseMobile();
+                      }}
+                      onContextMenu={(e) => {
+                        const items: ContextMenuEntry[] = [
+                          isVoiceHere
+                            ? {
+                                label: 'Leave voice',
+                                icon: <PhoneOff className="h-3.5 w-3.5" />,
+                                danger: true,
+                                onSelect: onLeaveVoice,
+                              }
+                            : {
+                                label: voiceActiveGroupId ? 'Switch voice' : 'Join voice',
+                                icon: <Volume2 className="h-3.5 w-3.5" />,
+                                onSelect: () => onJoinVoiceForGroup(group.groupId, group.name),
+                              },
+                        ];
+                        if (!isActive) {
+                          items.push({
+                            label: 'Open chat',
+                            icon: <MessageSquare className="h-3.5 w-3.5" />,
+                            onSelect: () => {
+                              onSelectGroup(group.groupId);
+                              onCloseMobile();
+                            },
+                          });
+                        }
+                        items.push(
+                          { type: 'separator' },
+                          {
+                            label: 'Rename group',
+                            icon: <Pencil className="h-3.5 w-3.5" />,
+                            onSelect: () => {
+                              onRequestRenameGroup(group.groupId);
+                              onCloseMobile();
+                            },
+                          },
+                          {
+                            label: 'Leave group',
+                            icon: <LogOut className="h-3.5 w-3.5" />,
+                            danger: true,
+                            onSelect: () => onRequestLeaveGroup(group.groupId, group.name),
+                          },
+                        );
+                        openMenu(e, items);
                       }}
                       className={`group flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
                         isActive
@@ -251,6 +313,7 @@ export function Sidebar({
             <ul className="space-y-0.5">
               {dms.map((dm) => {
                 const isActive = activeView.kind === 'group' && activeView.groupId === dm.groupId;
+                const isVoiceHere = voiceActiveGroupId === dm.groupId;
                 const otherProfile = profilesMap[dm.otherUid];
                 const label = otherProfile?.displayName || dm.name;
                 const voiceCount = (voicePeersByGroup[dm.groupId] || []).length;
@@ -261,6 +324,48 @@ export function Sidebar({
                       onClick={() => {
                         onSelectGroup(dm.groupId);
                         onCloseMobile();
+                      }}
+                      onContextMenu={(e) => {
+                        const items: ContextMenuEntry[] = [
+                          isVoiceHere
+                            ? {
+                                label: 'Leave voice',
+                                icon: <PhoneOff className="h-3.5 w-3.5" />,
+                                danger: true,
+                                onSelect: onLeaveVoice,
+                              }
+                            : {
+                                label: voiceActiveGroupId ? 'Switch voice' : 'Join voice',
+                                icon: <Volume2 className="h-3.5 w-3.5" />,
+                                onSelect: () => onJoinVoiceForGroup(dm.groupId, label),
+                              },
+                        ];
+                        if (!isActive) {
+                          items.push({
+                            label: 'Open chat',
+                            icon: <MessageSquare className="h-3.5 w-3.5" />,
+                            onSelect: () => {
+                              onSelectGroup(dm.groupId);
+                              onCloseMobile();
+                            },
+                          });
+                        }
+                        if (dm.otherUid) {
+                          items.push({ type: 'separator' });
+                          if (otherProfile?.friendCode && otherProfile.friendCode !== '—') {
+                            items.push({
+                              label: 'Copy friend code',
+                              icon: <Copy className="h-3.5 w-3.5" />,
+                              onSelect: () => copyText(otherProfile.friendCode),
+                            });
+                          }
+                          items.push({
+                            label: `Start group with ${label}`,
+                            icon: <Plus className="h-3.5 w-3.5" />,
+                            onSelect: () => onStartGroupWithFriend(dm.otherUid),
+                          });
+                        }
+                        openMenu(e, items);
                       }}
                       className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
                         isActive
@@ -291,7 +396,50 @@ export function Sidebar({
 
       {/* Docked Active Voice Bar (only visible while connected) */}
       {voiceActiveGroupId && (
-        <div className="shrink-0 border-t border-[rgba(255,248,240,0.08)] bg-[#191816] px-3 py-2.5">
+        <div
+          className="shrink-0 border-t border-[rgba(255,248,240,0.08)] bg-[#191816] px-3 py-2.5"
+          onContextMenu={(e) => {
+            openMenu(e, [
+              {
+                label: `Go to ${voiceActiveGroupName}`,
+                icon: <MessageSquare className="h-3.5 w-3.5" />,
+                onSelect: () => {
+                  onSelectGroup(voiceActiveGroupId);
+                  onCloseMobile();
+                },
+              },
+              { type: 'separator' },
+              {
+                label: voiceMuted ? 'Unmute microphone' : 'Mute microphone',
+                icon: voiceMuted ? <Mic className="h-3.5 w-3.5" /> : <MicOff className="h-3.5 w-3.5" />,
+                shortcut: 'M',
+                onSelect: onToggleMute,
+              },
+              {
+                label: voiceDeafened ? 'Undeafen audio' : 'Deafen audio',
+                icon: voiceDeafened ? (
+                  <Headphones className="h-3.5 w-3.5" />
+                ) : (
+                  <HeadphoneOff className="h-3.5 w-3.5" />
+                ),
+                shortcut: 'D',
+                onSelect: onToggleDeafen,
+              },
+              {
+                label: 'Voice settings',
+                icon: <SlidersHorizontal className="h-3.5 w-3.5" />,
+                onSelect: onOpenVoiceSettings,
+              },
+              { type: 'separator' },
+              {
+                label: 'Leave voice',
+                icon: <PhoneOff className="h-3.5 w-3.5" />,
+                danger: true,
+                onSelect: onLeaveVoice,
+              },
+            ]);
+          }}
+        >
           <div className="flex items-center justify-between gap-2">
             <button
               type="button"
@@ -426,7 +574,40 @@ export function Sidebar({
       )}
 
       {/* User Account Footer */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-t border-[rgba(255,248,240,0.08)] px-3 py-2.5">
+      <div
+        className="flex shrink-0 items-center justify-between gap-2 border-t border-[rgba(255,248,240,0.08)] px-3 py-2.5"
+        onContextMenu={(e) => {
+          openMenu(e, [
+            {
+              label: 'Edit profile',
+              icon: <User className="h-3.5 w-3.5" />,
+              onSelect: onOpenEditProfile,
+            },
+            {
+              label: 'Copy friend code',
+              icon: <Copy className="h-3.5 w-3.5" />,
+              onSelect: () => void handleCopyCode(),
+            },
+            {
+              label: 'Voice settings',
+              icon: <SlidersHorizontal className="h-3.5 w-3.5" />,
+              onSelect: onOpenVoiceSettings,
+            },
+            {
+              label: `Switch to ${theme === 'midnight' ? 'Hearth' : 'Midnight'} theme`,
+              icon: <Palette className="h-3.5 w-3.5" />,
+              onSelect: onToggleTheme,
+            },
+            { type: 'separator' },
+            {
+              label: 'Sign out',
+              icon: <LogOut className="h-3.5 w-3.5" />,
+              danger: true,
+              onSelect: onSignOut,
+            },
+          ]);
+        }}
+      >
         <button
           type="button"
           onClick={onOpenEditProfile}

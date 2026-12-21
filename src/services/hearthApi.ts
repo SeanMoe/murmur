@@ -476,6 +476,14 @@ export async function leaveGroup(
   }
 }
 
+export async function leaveGroupById(groupId: string, uid: string): Promise<void> {
+  const snap = await getDoc(doc(db, 'groups', groupId));
+  const memberCount = snap.exists()
+    ? Number((snap.data() as { memberCount?: unknown }).memberCount ?? 1)
+    : 1;
+  await leaveGroup(groupId, uid, memberCount);
+}
+
 export async function sendMessage(
   groupId: string,
   author: UserProfile,

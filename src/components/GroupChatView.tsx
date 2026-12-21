@@ -1,13 +1,16 @@
 import {
   Check,
+  Copy,
   HeadphoneOff,
   Headphones,
+  LogOut,
   Menu,
   Mic,
   MicOff,
   PanelRight,
   Pencil,
   PhoneOff,
+  Reply,
   Send,
   SlidersHorizontal,
   SmilePlus,
@@ -41,6 +44,7 @@ import type {
 } from '../types/hearth';
 import { formatKeyCode, type VoiceInputMode } from '../types/voiceSettings';
 import { Avatar } from './Avatar';
+import { useContextMenu, type ContextMenuEntry } from './ContextMenu';
 import { GroupDetailsDrawer } from './GroupDetailsDrawer';
 
 interface GroupChatViewProps {
@@ -65,9 +69,15 @@ interface GroupChatViewProps {
   voicePttActive: boolean;
   voiceError: string | null;
   detailsOpen: boolean;
+  pendingRenameGroupId?: string | null;
+  onClearPendingRename: () => void;
+  onRequestLeaveGroup: () => void;
   onToggleDetails: () => void;
   onOpenMobileMenu: () => void;
   onOpenVoiceSettings: () => void;
+  onOpenEditProfile: () => void;
+  onMessageMember: (member: UserProfile) => void;
+  onStartGroupWithMember: (memberUid: string) => void;
   onRenameGroup: (nextName: string) => Promise<void>;
   onAddFriendToGroup: (friendUid: string) => Promise<void>;
   onLeaveGroup: () => Promise<void>;
@@ -108,9 +118,15 @@ export function GroupChatView({
   voicePttActive,
   voiceError,
   detailsOpen,
+  pendingRenameGroupId,
+  onClearPendingRename,
+  onRequestLeaveGroup,
   onToggleDetails,
   onOpenMobileMenu,
   onOpenVoiceSettings,
+  onOpenEditProfile,
+  onMessageMember,
+  onStartGroupWithMember,
   onRenameGroup,
   onAddFriendToGroup,
   onLeaveGroup,
@@ -131,7 +147,11 @@ export function GroupChatView({
   const [editDraft, setEditDraft] = useState('');
   const [renamingHeader, setRenamingHeader] = useState(false);
   const [headerNameDraft, setHeaderNameDraft] = useState(displayTitle);
+  const [replyTarget, setReplyTarget] = useState<{ authorName: string; snippet: string } | null>(
+    null,
+  );
 
+  const { openMenu } = useContextMenu();
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const prevGroupRef = useRef(group.id);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -139,7 +159,16 @@ export function GroupChatView({
   useEffect(() => {
     setHeaderNameDraft(displayTitle);
     setRenamingHeader(false);
+    setReplyTarget(null);
   }, [displayTitle, group.id]);
+
+  // Allow sidebar "Rename group" context action to immediately focus header inline rename
+  useEffect(() => {
+    if (!pendingRenameGroupId || pendingRenameGroupId !== group.id || group.isDm) return;
+    setHeaderNameDraft(group.name);
+    setRenamingHeader(true);
+    onClearPendingRename();
+  }, [pendingRenameGroupId, group.id, group.isDm, group.name, onClearPendingRename]);
 
   // Auto-scroll smoothly when new messages arrive or group changes
   useEffect(() => {
@@ -169,14 +198,34 @@ export function GroupChatView({
 
   const voicePeerUidSet = useMemo(() => new Set(voicePeers.map((p) => p.uid)), [voicePeers]);
 
+  const startQuoteReply = (msg: MessageRecord) => {
+    // Strip any existing nested quote lines when creating a concise quote snippet
+    const plain = msg.body
+      .split('\n')
+      .filter((line) => !line.startsWith('> '))
+      .join(' ')
+      .trim();
+    const rawSnippet = (plain || msg.body).replace(/\s+/g, ' ').trim();
+    const snippet = rawSnippet.length > 140 ? `${rawSnippet.slice(0, 137)}…` : rawSnippet;
+    setReplyTarget({ authorName: msg.authorName, snippet });
+    window.setTimeout(() => textareaRef.current?.focus(), 0);
+  };
+
   const handleSend = async (e?: FormEvent) => {
     e?.preventDefault();
     const body = composer.trim();
     if (!body || sending) return;
+    const payload = replyTarget
+      ? `> ${replyTarget.authorName}: ${replyTarget.snippet}\n${body}`.slice(
+          0,
+          SCHEMA_LIMITS.MESSAGE_MAX,
+        )
+      : body;
     setComposer('');
+    setReplyTarget(null);
     setSending(true);
     try {
-      await onSendMessage(body);
+      await onSendMessage(payload);
     } finally {
       setSending(false);
       textareaRef.current?.focus();
@@ -184,6 +233,11 @@ export function GroupChatView({
   };
 
   const handleComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Escape' && replyTarget) {
+      e.preventDefault();
+      setReplyTarget(null);
+      return;
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       void handleSend();
@@ -214,7 +268,50 @@ export function GroupChatView({
     <div className="flex h-full min-w-0 flex-1 overflow-hidden bg-[#161514]">
       <div className="flex h-full min-w-0 flex-1 flex-col">
         {/* Top Bar */}
-        <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-[rgba(255,248,240,0.08)] px-4 sm:px-6">
+        <header
+          className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-[rgba(255,248,240,0.08)] px-4 sm:px-6"
+          onContextMenu={(e) => {
+            const items: ContextMenuEntry[] = [
+              isInThisVoiceRoom
+                ? {
+                    label: 'Leave voice',
+                    icon: <PhoneOff className="h-3.5 w-3.5" />,
+                    danger: true,
+                    onSelect: () => void onLeaveVoice(),
+                  }
+                : {
+                    label: isInAnotherVoiceRoom ? 'Switch voice' : 'Join voice',
+                    icon: <Volume2 className="h-3.5 w-3.5" />,
+                    onSelect: () => void onJoinVoice(),
+                  },
+              {
+                label: detailsOpen ? 'Hide details panel' : 'Show details panel',
+                icon: <PanelRight className="h-3.5 w-3.5" />,
+                onSelect: onToggleDetails,
+              },
+            ];
+            if (!group.isDm) {
+              items.push(
+                { type: 'separator' },
+                {
+                  label: 'Rename group',
+                  icon: <Pencil className="h-3.5 w-3.5" />,
+                  onSelect: () => {
+                    setHeaderNameDraft(group.name);
+                    setRenamingHeader(true);
+                  },
+                },
+                {
+                  label: 'Leave group',
+                  icon: <LogOut className="h-3.5 w-3.5" />,
+                  danger: true,
+                  onSelect: onRequestLeaveGroup,
+                },
+              );
+            }
+            openMenu(e, items);
+          }}
+        >
           <div className="flex min-w-0 items-center gap-3">
             <button
               type="button"
@@ -292,7 +389,56 @@ export function GroupChatView({
         </header>
 
         {/* Quiet Always-On Voice Strip */}
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[rgba(255,248,240,0.08)] bg-[#1A1817] px-4 py-2.5 sm:px-6">
+        <div
+          className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[rgba(255,248,240,0.08)] bg-[#1A1817] px-4 py-2.5 sm:px-6"
+          onContextMenu={(e) => {
+            const items: ContextMenuEntry[] = isInThisVoiceRoom
+              ? [
+                  {
+                    label: voiceMuted ? 'Unmute microphone' : 'Mute microphone',
+                    icon: voiceMuted ? <Mic className="h-3.5 w-3.5" /> : <MicOff className="h-3.5 w-3.5" />,
+                    shortcut: 'M',
+                    onSelect: () => void onToggleMute(),
+                  },
+                  {
+                    label: voiceDeafened ? 'Undeafen audio' : 'Deafen audio',
+                    icon: voiceDeafened ? (
+                      <Headphones className="h-3.5 w-3.5" />
+                    ) : (
+                      <HeadphoneOff className="h-3.5 w-3.5" />
+                    ),
+                    shortcut: 'D',
+                    onSelect: () => void onToggleDeafen(),
+                  },
+                  {
+                    label: 'Voice settings',
+                    icon: <SlidersHorizontal className="h-3.5 w-3.5" />,
+                    onSelect: onOpenVoiceSettings,
+                  },
+                  { type: 'separator' },
+                  {
+                    label: 'Leave voice',
+                    icon: <PhoneOff className="h-3.5 w-3.5" />,
+                    danger: true,
+                    onSelect: () => void onLeaveVoice(),
+                  },
+                ]
+              : [
+                  {
+                    label: isInAnotherVoiceRoom ? 'Switch voice here' : 'Join voice',
+                    icon: <Volume2 className="h-3.5 w-3.5" />,
+                    disabled: voiceJoining,
+                    onSelect: () => void onJoinVoice(),
+                  },
+                  {
+                    label: 'Voice settings',
+                    icon: <SlidersHorizontal className="h-3.5 w-3.5" />,
+                    onSelect: onOpenVoiceSettings,
+                  },
+                ];
+            openMenu(e, items);
+          }}
+        >
           <div className="flex min-w-0 flex-1 items-center gap-3">
             <Volume2
               className={`h-4 w-4 shrink-0 ${
@@ -526,6 +672,63 @@ export function GroupChatView({
                     )}
 
                     <article
+                      onContextMenu={(e) => {
+                        if (editingMessageId === msg.id) return;
+                        const selection = window.getSelection?.()?.toString().trim() || '';
+                        const items: ContextMenuEntry[] = [
+                          {
+                            type: 'reactions',
+                            options: REACTION_OPTIONS.map((opt) => {
+                              const iReacted = Boolean(
+                                reactionsByMessage[msg.id]?.[opt.key]?.includes(currentUser.uid),
+                              );
+                              return {
+                                key: opt.key,
+                                emoji: opt.emoji,
+                                label: opt.label,
+                                active: iReacted,
+                                onSelect: () => void onToggleReaction(msg.id, opt.key, iReacted),
+                              };
+                            }),
+                          },
+                          { type: 'separator' },
+                          {
+                            label: 'Quote reply',
+                            icon: <Reply className="h-3.5 w-3.5" />,
+                            onSelect: () => startQuoteReply(msg),
+                          },
+                          {
+                            label: selection ? 'Copy selection' : 'Copy text',
+                            icon: <Copy className="h-3.5 w-3.5" />,
+                            onSelect: () => {
+                              void navigator.clipboard
+                                ?.writeText(selection || msg.body)
+                                .catch(() => undefined);
+                            },
+                          },
+                        ];
+                        if (isOwn) {
+                          items.push(
+                            { type: 'separator' },
+                            {
+                              label: 'Edit message',
+                              icon: <Pencil className="h-3.5 w-3.5" />,
+                              onSelect: () => {
+                                setEditDraft(msg.body);
+                                setEditingMessageId(msg.id);
+                                setPickerMessageId(null);
+                              },
+                            },
+                            {
+                              label: 'Delete message',
+                              icon: <Trash2 className="h-3.5 w-3.5" />,
+                              danger: true,
+                              onSelect: () => void onDeleteMessage(msg.id),
+                            },
+                          );
+                        }
+                        openMenu(e, items);
+                      }}
                       className={`group relative flex gap-3 rounded-lg px-2 transition-colors hover:bg-[#1E1C1A]/75 ${
                         withinGroupWindow ? 'py-0.5' : 'mt-3 py-1.5'
                       }`}
@@ -591,12 +794,33 @@ export function GroupChatView({
                             </div>
                           </form>
                         ) : (
-                          <p className="whitespace-pre-wrap break-words text-[15px] leading-[1.52] text-[#EAE6E1]/95">
-                            {msg.body}
-                            {isEdited && (
-                              <span className="ml-1.5 text-[11px] text-[#76716A]">(edited)</span>
-                            )}
-                          </p>
+                          (() => {
+                            const lines = msg.body.split('\n');
+                            const quoteLines: string[] = [];
+                            let bodyStart = 0;
+                            while (bodyStart < lines.length && lines[bodyStart].startsWith('> ')) {
+                              quoteLines.push(lines[bodyStart].slice(2));
+                              bodyStart += 1;
+                            }
+                            const remainder = lines.slice(bodyStart).join('\n');
+                            return (
+                              <div>
+                                {quoteLines.length > 0 && (
+                                  <div className="mb-1 rounded-r-md border-l-2 border-[#7B8FA1] bg-[#1E1C1A]/80 px-2.5 py-1 text-xs leading-snug text-[#9E9890]">
+                                    {quoteLines.join(' ')}
+                                  </div>
+                                )}
+                                <p className="whitespace-pre-wrap break-words text-[15px] leading-[1.52] text-[#EAE6E1]/95">
+                                  {quoteLines.length > 0 ? remainder : msg.body}
+                                  {isEdited && (
+                                    <span className="ml-1.5 text-[11px] text-[#76716A]">
+                                      (edited)
+                                    </span>
+                                  )}
+                                </p>
+                              </div>
+                            );
+                          })()
                         )}
 
                         {/* Inline Reaction Buttons */}
@@ -647,6 +871,15 @@ export function GroupChatView({
                           title="Add reaction"
                         >
                           <SmilePlus className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => startQuoteReply(msg)}
+                          className="rounded-md p-1.5 text-[#9E9890] transition-colors hover:bg-[#262422] hover:text-[#EAE6E1]"
+                          aria-label="Quote reply"
+                          title="Quote reply"
+                        >
+                          <Reply className="h-3.5 w-3.5" />
                         </button>
                         {isOwn && (
                           <>
@@ -720,6 +953,25 @@ export function GroupChatView({
           onSubmit={(e) => void handleSend(e)}
           className="shrink-0 border-t border-[rgba(255,248,240,0.06)] px-4 py-3 sm:px-6"
         >
+          {replyTarget && (
+            <div className="mx-auto mb-2 flex max-w-3xl items-center justify-between gap-2 rounded-lg border border-[rgba(255,248,240,0.08)] bg-[#1E1C1A] px-3 py-1.5 text-xs">
+              <div className="flex min-w-0 items-center gap-2">
+                <Reply className="h-3.5 w-3.5 shrink-0 text-[#7B8FA1]" aria-hidden="true" />
+                <span className="shrink-0 font-medium text-[#EAE6E1]">
+                  {replyTarget.authorName}
+                </span>
+                <span className="truncate text-[#9E9890]">{replyTarget.snippet}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReplyTarget(null)}
+                className="rounded p-0.5 text-[#76716A] transition-colors hover:bg-[#262422] hover:text-[#EAE6E1]"
+                aria-label="Cancel quote reply"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
           <div className="mx-auto flex max-w-3xl items-end gap-2 rounded-xl border border-[rgba(255,248,240,0.1)] bg-[#1E1C1A] px-3 py-2 transition-colors focus-within:border-[#7B8FA1]/60">
             <textarea
               ref={textareaRef}
@@ -748,6 +1000,7 @@ export function GroupChatView({
       <div className="hidden h-full md:flex">
         <GroupDetailsDrawer
           open={detailsOpen}
+          currentUserUid={currentUser.uid}
           group={group}
           members={members}
           friends={friends}
@@ -756,6 +1009,9 @@ export function GroupChatView({
           onRename={onRenameGroup}
           onAddFriend={onAddFriendToGroup}
           onLeaveGroup={onLeaveGroup}
+          onMessageMember={onMessageMember}
+          onStartGroupWithMember={onStartGroupWithMember}
+          onOpenEditProfile={onOpenEditProfile}
         />
       </div>
 
@@ -769,6 +1025,7 @@ export function GroupChatView({
           <div className="relative z-10 h-full">
             <GroupDetailsDrawer
               open={detailsOpen}
+              currentUserUid={currentUser.uid}
               group={group}
               members={members}
               friends={friends}
@@ -777,6 +1034,9 @@ export function GroupChatView({
               onRename={onRenameGroup}
               onAddFriend={onAddFriendToGroup}
               onLeaveGroup={onLeaveGroup}
+              onMessageMember={onMessageMember}
+              onStartGroupWithMember={onStartGroupWithMember}
+              onOpenEditProfile={onOpenEditProfile}
             />
           </div>
         </div>

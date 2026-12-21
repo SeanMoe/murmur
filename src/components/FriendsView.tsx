@@ -12,6 +12,7 @@ import {
 import { useMemo, useState, type FormEvent } from 'react';
 import type { FriendshipRecord, UserProfile } from '../types/hearth';
 import { Avatar } from './Avatar';
+import { useContextMenu, type ContextMenuEntry } from './ContextMenu';
 
 type FriendsTab = 'all' | 'requests' | 'add';
 
@@ -47,6 +48,11 @@ export function FriendsView({
   const [feedback, setFeedback] = useState<{ ok: boolean; message: string } | null>(null);
   const [copied, setCopied] = useState(false);
   const [busyPairId, setBusyPairId] = useState<string | null>(null);
+  const { openMenu } = useContextMenu();
+
+  const copyCode = (code: string) => {
+    void navigator.clipboard?.writeText(code).catch(() => undefined);
+  };
 
   const { accepted, incoming, outgoing } = useMemo(() => {
     const acc: { pairId: string; other: UserProfile }[] = [];
@@ -290,7 +296,35 @@ export function FriendsView({
                     {incoming.map(({ pairId, other }) => (
                       <li
                         key={pairId}
-                        className="flex items-center justify-between gap-3 py-3"
+                        onContextMenu={(e) => {
+                          const items: ContextMenuEntry[] = [
+                            {
+                              label: 'Accept request',
+                              icon: <Check className="h-3.5 w-3.5" />,
+                              disabled: busyPairId === pairId,
+                              onSelect: () => void handleAccept(pairId),
+                            },
+                            ...(other.friendCode && other.friendCode !== '—'
+                              ? [
+                                  {
+                                    label: 'Copy friend code',
+                                    icon: <Copy className="h-3.5 w-3.5" />,
+                                    onSelect: () => copyCode(other.friendCode),
+                                  },
+                                ]
+                              : []),
+                            { type: 'separator' },
+                            {
+                              label: 'Decline request',
+                              icon: <X className="h-3.5 w-3.5" />,
+                              danger: true,
+                              disabled: busyPairId === pairId,
+                              onSelect: () => void handleRemove(pairId),
+                            },
+                          ];
+                          openMenu(e, items);
+                        }}
+                        className="flex items-center justify-between gap-3 rounded-lg px-2 py-3 transition-colors hover:bg-[#1E1C1A]/75"
                       >
                         <div className="flex min-w-0 items-center gap-3">
                           <Avatar name={other.displayName} photoURL={other.photoURL} size="md" />
@@ -340,7 +374,29 @@ export function FriendsView({
                     {outgoing.map(({ pairId, other }) => (
                       <li
                         key={pairId}
-                        className="flex items-center justify-between gap-3 py-3"
+                        onContextMenu={(e) => {
+                          const items: ContextMenuEntry[] = [
+                            ...(other.friendCode && other.friendCode !== '—'
+                              ? [
+                                  {
+                                    label: 'Copy friend code',
+                                    icon: <Copy className="h-3.5 w-3.5" />,
+                                    onSelect: () => copyCode(other.friendCode),
+                                  },
+                                  { type: 'separator' as const },
+                                ]
+                              : []),
+                            {
+                              label: 'Cancel request',
+                              icon: <X className="h-3.5 w-3.5" />,
+                              danger: true,
+                              disabled: busyPairId === pairId,
+                              onSelect: () => void handleRemove(pairId),
+                            },
+                          ];
+                          openMenu(e, items);
+                        }}
+                        className="flex items-center justify-between gap-3 rounded-lg px-2 py-3 transition-colors hover:bg-[#1E1C1A]/75"
                       >
                         <div className="flex min-w-0 items-center gap-3">
                           <Avatar name={other.displayName} photoURL={other.photoURL} size="md" />
@@ -433,7 +489,39 @@ export function FriendsView({
                   {filteredAccepted.map(({ pairId, other }) => (
                     <li
                       key={pairId}
-                      className="group flex items-center justify-between gap-3 py-3"
+                      onContextMenu={(e) => {
+                        const items: ContextMenuEntry[] = [
+                          {
+                            label: 'Message',
+                            icon: <MessageSquare className="h-3.5 w-3.5" />,
+                            onSelect: () => void onMessageFriend(other),
+                          },
+                          {
+                            label: 'Start group',
+                            icon: <Plus className="h-3.5 w-3.5" />,
+                            onSelect: () => onStartGroupWithFriend(other.uid),
+                          },
+                          ...(other.friendCode && other.friendCode !== '—'
+                            ? [
+                                {
+                                  label: 'Copy friend code',
+                                  icon: <Copy className="h-3.5 w-3.5" />,
+                                  onSelect: () => copyCode(other.friendCode),
+                                },
+                              ]
+                            : []),
+                          { type: 'separator' },
+                          {
+                            label: 'Remove friend',
+                            icon: <UserMinus className="h-3.5 w-3.5" />,
+                            danger: true,
+                            disabled: busyPairId === pairId,
+                            onSelect: () => void handleRemove(pairId),
+                          },
+                        ];
+                        openMenu(e, items);
+                      }}
+                      className="group flex items-center justify-between gap-3 rounded-lg px-2 py-3 transition-colors hover:bg-[#1E1C1A]/75"
                     >
                       <div className="flex min-w-0 items-center gap-3">
                         <Avatar name={other.displayName} photoURL={other.photoURL} size="md" />

@@ -8,6 +8,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { ContextMenuProvider } from './components/ContextMenu';
 import { CreateGroupModal } from './components/CreateGroupModal';
 import { EditProfileModal } from './components/EditProfileModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -30,6 +31,7 @@ import {
   editMessage,
   fetchProfilesMap,
   leaveGroup,
+  leaveGroupById,
   openOrCreateDm,
   removeFriendship,
   renameGroup,
@@ -82,6 +84,11 @@ function HearthWorkspace() {
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
   const [createGroupInitialUid, setCreateGroupInitialUid] = useState<string | null>(null);
   const [editProfileOpen, setEditProfileOpen] = useState(false);
+  const [pendingRenameGroupId, setPendingRenameGroupId] = useState<string | null>(null);
+  const [leaveConfirmTarget, setLeaveConfirmTarget] = useState<{
+    groupId: string;
+    groupName: string;
+  } | null>(null);
 
   const [friendships, setFriendships] = useState<FriendshipRecord[]>([]);
   const [userGroups, setUserGroups] = useState<UserGroupIndex[]>([]);
@@ -265,7 +272,8 @@ function HearthWorkspace() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (voiceSettingsOpen) setVoiceSettingsOpen(false);
+        if (leaveConfirmTarget) setLeaveConfirmTarget(null);
+        else if (voiceSettingsOpen) setVoiceSettingsOpen(false);
         else if (createGroupOpen) setCreateGroupOpen(false);
         else if (editProfileOpen) setEditProfileOpen(false);
         else if (mobileMenuOpen) setMobileMenuOpen(false);
@@ -292,7 +300,7 @@ function HearthWorkspace() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [createGroupOpen, editProfileOpen, mobileMenuOpen, voiceSettingsOpen, voiceSettings.inputMode, voiceSettings.pttKey, voice]);
+  }, [createGroupOpen, editProfileOpen, leaveConfirmTarget, mobileMenuOpen, voiceSettingsOpen, voiceSettings.inputMode, voiceSettings.pttKey, voice]);
 
   const { namedGroups, dmGroups } = useMemo(() => {
     const named: UserGroupIndex[] = [];
@@ -409,6 +417,28 @@ function HearthWorkspace() {
     await leaveGroup(leavingId, uid, leavingCount);
   }, [uid, activeGroupDoc, voice]);
 
+  const handleRequestRenameGroupFromSidebar = useCallback((groupId: string) => {
+    setActiveView({ kind: 'group', groupId });
+    setPendingRenameGroupId(groupId);
+  }, []);
+
+  const handleClearPendingRename = useCallback(() => {
+    setPendingRenameGroupId(null);
+  }, []);
+
+  const handleConfirmLeaveGroupById = useCallback(async () => {
+    if (!uid || !leaveConfirmTarget) return;
+    const targetId = leaveConfirmTarget.groupId;
+    setLeaveConfirmTarget(null);
+    if (activeView.kind === 'group' && activeView.groupId === targetId) {
+      setActiveView({ kind: 'friends' });
+    }
+    if (voice.activeGroupId === targetId) {
+      await voice.leaveVoice();
+    }
+    await leaveGroupById(targetId, uid);
+  }, [uid, leaveConfirmTarget, activeView, voice]);
+
   const handleSendMessage = useCallback(
     async (body: string) => {
       if (!profile || !activeGroupDoc) return;
@@ -494,6 +524,13 @@ function HearthWorkspace() {
         onToggleMute={() => void voice.toggleMute()}
         onToggleDeafen={() => void voice.toggleDeafen()}
         onLeaveVoice={() => void voice.leaveVoice()}
+        onJoinVoiceForGroup={(groupId, groupName) => void voice.joinVoice(groupId, groupName)}
+        onRequestRenameGroup={handleRequestRenameGroupFromSidebar}
+        onRequestLeaveGroup={(groupId, groupName) => setLeaveConfirmTarget({ groupId, groupName })}
+        onStartGroupWithFriend={(friendUid) => {
+          setCreateGroupInitialUid(friendUid);
+          setCreateGroupOpen(true);
+        }}
         onSignOut={() => void handleSignOut()}
         theme={theme}
         onToggleTheme={handleToggleTheme}
@@ -546,9 +583,20 @@ function HearthWorkspace() {
           voicePttActive={voice.pttActive}
           voiceError={voice.voiceError}
           detailsOpen={detailsOpen}
+          pendingRenameGroupId={pendingRenameGroupId}
+          onClearPendingRename={handleClearPendingRename}
+          onRequestLeaveGroup={() =>
+            setLeaveConfirmTarget({ groupId: activeGroupDoc.id, groupName: activeGroupDoc.name })
+          }
           onToggleDetails={() => setDetailsOpen((prev) => !prev)}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
           onOpenVoiceSettings={() => setVoiceSettingsOpen(true)}
+          onOpenEditProfile={() => setEditProfileOpen(true)}
+          onMessageMember={(member) => void handleMessageFriend(member)}
+          onStartGroupWithMember={(memberUid) => {
+            setCreateGroupInitialUid(memberUid);
+            setCreateGroupOpen(true);
+          }}
           onRenameGroup={handleRenameGroup}
           onAddFriendToGroup={handleAddFriendToGroup}
           onLeaveGroup={handleLeaveGroup}
@@ -594,6 +642,43 @@ function HearthWorkspace() {
           onClose={() => setVoiceSettingsOpen(false)}
         />
       )}
+
+      {leaveConfirmTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="leave-group-confirm-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setLeaveConfirmTarget(null);
+          }}
+        >
+          <div className="w-full max-w-xs rounded-xl border border-[rgba(255,248,240,0.1)] bg-[#1E1C1A] p-5 text-[#EAE6E1]">
+            <h2 id="leave-group-confirm-title" className="text-base font-semibold">
+              Leave “{leaveConfirmTarget.groupName}”?
+            </h2>
+            <p className="mt-1.5 text-xs leading-relaxed text-[#9E9890]">
+              You will be removed from this group and its voice room until someone adds you back.
+            </p>
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setLeaveConfirmTarget(null)}
+                className="rounded-lg px-3.5 py-1.5 text-xs font-medium text-[#9E9890] transition-colors hover:bg-[#262422] hover:text-[#EAE6E1]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmLeaveGroupById()}
+                className="rounded-lg bg-[#C96D61] px-3.5 py-1.5 text-xs font-medium text-[#161514] transition-opacity hover:opacity-90"
+              >
+                Leave group
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -602,7 +687,9 @@ export default function App() {
   return (
     <ErrorBoundary>
       <FirebaseProvider>
-        <HearthWorkspace />
+        <ContextMenuProvider>
+          <HearthWorkspace />
+        </ContextMenuProvider>
       </FirebaseProvider>
     </ErrorBoundary>
   );
