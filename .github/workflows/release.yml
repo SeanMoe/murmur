@@ -33,10 +33,21 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Rust cache
+      - name: Restore Rust cache from main
         uses: swatinem/rust-cache@v2
         with:
           workspaces: './src-tauri -> target'
+          shared-key: 'murmur-win-release'
+          # Tag caches are isolated per tag and unreadable by future tags;
+          # the cache-rust workflow maintains the shared cache on `main`.
+          save-if: ${{ github.ref_type != 'tag' }}
+
+      - name: Cache Tauri NSIS bundler tools
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/tauri
+          key: tauri-nsis-tools-v1
+          restore-keys: tauri-nsis-tools-
 
       - name: Install frontend dependencies
         run: npm ci

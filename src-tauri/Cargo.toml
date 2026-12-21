@@ -26,7 +26,6 @@ windows-core = "0.62"
 
 [profile.release]
 panic = "abort"
-codegen-units = 1
-lto = true
+lto = "thin"
 opt-level = 3
 strip = true

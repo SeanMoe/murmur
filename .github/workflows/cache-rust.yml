@@ -1,0 +1,44 @@
+name: Warm Windows Rust Cache
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'src-tauri/Cargo.toml'
+      - 'src-tauri/Cargo.lock'
+      - '.github/workflows/cache-rust.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: warm-rust-cache-windows
+  cancel-in-progress: true
+
+jobs:
+  warm-cache:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache (saved to main for all future v* tags)
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+          shared-key: 'murmur-win-release'
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Precompile exact Tauri release dependencies
+        run: npx tauri build --no-bundle
