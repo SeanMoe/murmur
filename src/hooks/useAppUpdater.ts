@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { isTauriDesktop } from '../lib/tauri';
 
-export type UpdaterStatus = 'idle' | 'available' | 'downloading' | 'installing' | 'error';
+export type UpdaterStatus = 'idle' | 'checking' | 'up-to-date' | 'available' | 'downloading' | 'installing' | 'error';
 
 export interface AppUpdaterState {
+  currentVersion: string | null;
   availableVersion: string | null;
   status: UpdaterStatus;
   progressPercent: number | null;
   error: string | null;
   dismissed: boolean;
+  checkNow: () => Promise<void>;
   installUpdate: () => Promise<void>;
   dismiss: () => void;
 }
@@ -21,6 +23,7 @@ const INITIAL_CHECK_DELAY_MS = 3_000;
 const PERIODIC_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000; // 4 hours
 
 export function useAppUpdater(): AppUpdaterState {
+  const [currentVersion, setCurrentVersion] = useState<string | null>(null);
   const [availableVersion, setAvailableVersion] = useState<string | null>(null);
   const [status, setStatus] = useState<UpdaterStatus>('idle');
   const [progressPercent, setProgressPercent] = useState<number | null>(null);
@@ -31,9 +34,35 @@ export function useAppUpdater(): AppUpdaterState {
   const statusRef = useRef<UpdaterStatus>('idle');
   statusRef.current = status;
 
-  const checkForUpdate = useCallback(async () => {
+  useEffect(() => {
     if (!isTauriDesktop()) return;
-    if (statusRef.current === 'downloading' || statusRef.current === 'installing') return;
+    let cancelled = false;
+    void import('@tauri-apps/api/app')
+      .then(({ getVersion }) => getVersion())
+      .then((ver) => {
+        if (!cancelled) setCurrentVersion(ver);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const runCheck = useCallback(async (manual: boolean) => {
+    if (!isTauriDesktop()) return;
+    if (
+      statusRef.current === 'downloading' ||
+      statusRef.current === 'installing' ||
+      statusRef.current === 'checking'
+    ) {
+      return;
+    }
+
+    if (manual) {
+      setStatus('checking');
+      setError(null);
+      setDismissed(false);
+    }
 
     try {
       const { check } = await import('@tauri-apps/plugin-updater');
@@ -45,20 +74,33 @@ export function useAppUpdater(): AppUpdaterState {
         pendingUpdateRef.current = update;
         setAvailableVersion(update.version);
         setStatus('available');
+        setDismissed(false);
         setError(null);
+      } else if (manual) {
+        setStatus('up-to-date');
+        window.setTimeout(() => {
+          setStatus((prev) => (prev === 'up-to-date' ? 'idle' : prev));
+        }, 2500);
       }
-    } catch {
-      // Silently ignore offline / transient release-check errors
+    } catch (err) {
+      if (manual) {
+        setStatus('error');
+        setError(err instanceof Error ? err.message : 'Could not check for updates.');
+      }
     }
   }, []);
+
+  const checkNow = useCallback(async () => {
+    await runCheck(true);
+  }, [runCheck]);
 
   useEffect(() => {
     if (!isTauriDesktop()) return;
     const initialTimer = window.setTimeout(() => {
-      void checkForUpdate();
+      void runCheck(false);
     }, INITIAL_CHECK_DELAY_MS);
     const interval = window.setInterval(() => {
-      void checkForUpdate();
+      void runCheck(false);
     }, PERIODIC_CHECK_INTERVAL_MS);
 
     return () => {
@@ -69,7 +111,7 @@ export function useAppUpdater(): AppUpdaterState {
         pendingUpdateRef.current = null;
       }
     };
-  }, [checkForUpdate]);
+  }, [runCheck]);
 
   const installUpdate = useCallback(async () => {
     const update = pendingUpdateRef.current;
@@ -114,11 +156,13 @@ export function useAppUpdater(): AppUpdaterState {
   }, []);
 
   return {
+    currentVersion,
     availableVersion,
     status,
     progressPercent,
     error,
     dismissed,
+    checkNow,
     installUpdate,
     dismiss,
   };

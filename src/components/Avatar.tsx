@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { getAvatarPreset } from '../lib/avatarPresets';
 import { initialsFor } from '../lib/constants';
 
 interface AvatarProps {
@@ -47,7 +48,8 @@ export function Avatar({
     setImgFailed(false);
   }, [photoURL]);
 
-  const showImage = Boolean(photoURL && !imgFailed);
+  const preset = getAvatarPreset(photoURL);
+  const showImage = Boolean(!preset && photoURL && !imgFailed);
 
   return (
     <span
@@ -57,7 +59,15 @@ export function Avatar({
         muted ? 'opacity-70' : ''
       } ${className}`}
     >
-      {showImage ? (
+      {preset ? (
+        <span
+          className="flex h-full w-full items-center justify-center overflow-hidden rounded-full"
+          style={{ backgroundColor: preset.bg }}
+          aria-hidden="true"
+        >
+          {preset.renderGlyph(preset.fg, preset.accent)}
+        </span>
+      ) : showImage ? (
         <img
           src={photoURL}
           alt={name}

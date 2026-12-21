@@ -1,11 +1,19 @@
-import { ArrowRight, KeyRound, Mail, Volume2 } from 'lucide-react';
+import { ArrowDownToLine, ArrowRight, KeyRound, Mail, Palette, Volume2 } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
+import type { AppUpdaterState } from '../hooks/useAppUpdater';
 import { useAuth } from '../hooks/useAuth';
 import { isTauriDesktop } from '../lib/tauri';
+import type { AppTheme } from '../lib/theme';
 
 const BACKDROP_URL = '/src/assets/images/signin_ambient_backdrop_1797795196083.jpg';
 
-export function SignInScreen() {
+interface SignInScreenProps {
+  theme: AppTheme;
+  onToggleTheme: () => void;
+  updater?: AppUpdaterState;
+}
+
+export function SignInScreen({ theme, onToggleTheme, updater }: SignInScreenProps) {
   const {
     signInWithGoogle,
     sendEmailSignInLink,
@@ -44,10 +52,47 @@ export function SignInScreen() {
       <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#161514] via-transparent to-[#161514]/40" />
 
       <div className="relative z-10 flex w-full flex-col justify-between px-8 py-10 sm:px-14 lg:px-20">
-        <header className="flex items-center justify-between">
-          <span className="font-display text-xl font-semibold tracking-tight text-[#EAE6E1] whitespace-nowrap shrink-0">
-            Murmur
-          </span>
+        <header className="flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2.5">
+            <span className="font-display text-xl font-semibold tracking-tight text-[#EAE6E1] whitespace-nowrap shrink-0">
+              Murmur
+            </span>
+            {updater?.currentVersion && (
+              <span className="font-mono text-xs tabular-nums text-[#76716A]">
+                v{updater.currentVersion}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            {updater && updater.availableVersion && !updater.dismissed && (
+              <button
+                type="button"
+                disabled={updater.status === 'downloading' || updater.status === 'installing'}
+                onClick={() => void updater.installUpdate()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[rgba(255,248,240,0.12)] bg-[#1E1C1A]/90 px-3 py-1.5 text-xs font-medium text-[#8EC2A8] transition-colors hover:bg-[#262422] disabled:opacity-60"
+              >
+                <ArrowDownToLine className="h-3.5 w-3.5" />
+                <span>
+                  {updater.status === 'downloading'
+                    ? updater.progressPercent !== null
+                      ? `Updating ${updater.progressPercent}%…`
+                      : 'Downloading…'
+                    : updater.status === 'installing'
+                      ? 'Installing…'
+                      : `Install v${updater.availableVersion}`}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onToggleTheme}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[rgba(255,248,240,0.1)] bg-[#1E1C1A]/80 px-3 py-1.5 text-xs font-medium text-[#9E9890] transition-colors hover:bg-[#262422] hover:text-[#EAE6E1]"
+              title="Switch color scheme"
+            >
+              <Palette className="h-3.5 w-3.5" />
+              <span>{theme === 'midnight' ? 'Midnight' : 'Hearth'}</span>
+            </button>
+          </div>
         </header>
 
         <main className="my-auto max-w-xl py-10">

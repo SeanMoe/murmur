@@ -19,6 +19,7 @@ import {
   SCHEMA_LIMITS,
   type EmojiKey,
 } from '../lib/constants';
+import { isPresetAvatar } from '../lib/avatarPresets';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import type {
   FriendshipRecord,
@@ -93,6 +94,7 @@ export async function ensureUserProfile(user: {
 export function normalizePhotoUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) return '';
+  if (isPresetAvatar(trimmed)) return trimmed;
   if (trimmed.length > SCHEMA_LIMITS.PHOTO_URL_MAX) {
     throw new Error(`Image URL must be ${SCHEMA_LIMITS.PHOTO_URL_MAX} characters or fewer.`);
   }
@@ -100,7 +102,7 @@ export function normalizePhotoUrl(rawUrl: string): string {
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error('Enter a valid http:// or https:// image URL, or leave it blank for initials.');
+    throw new Error('Enter a valid http:// or https:// image URL, or pick a built-in avatar.');
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     throw new Error('Image URL must start with https:// or http://.');

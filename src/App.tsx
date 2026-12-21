@@ -21,6 +21,7 @@ import { FirebaseProvider, useAuth } from './hooks/useAuth';
 import { useVoiceRoom } from './hooks/useVoiceRoom';
 import { VOICE_PEER_STALE_MS, type EmojiKey } from './lib/constants';
 import { db, handleFirestoreError, OperationType } from './lib/firebase';
+import { loadTheme, saveTheme, type AppTheme } from './lib/theme';
 import {
   acceptFriendRequest,
   addMemberToGroup,
@@ -58,8 +59,17 @@ function HearthWorkspace() {
   const { authReady, user, profile, signOut, saveProfile } = useAuth();
   const [voiceSettings, setVoiceSettings] = useState<VoiceSettings>(() => loadVoiceSettings());
   const [voiceSettingsOpen, setVoiceSettingsOpen] = useState(false);
+  const [theme, setTheme] = useState<AppTheme>(() => loadTheme());
   const voice = useVoiceRoom(profile, voiceSettings);
   const updater = useAppUpdater();
+
+  const handleToggleTheme = useCallback(() => {
+    setTheme((prev) => {
+      const next: AppTheme = prev === 'hearth' ? 'midnight' : 'hearth';
+      saveTheme(next);
+      return next;
+    });
+  }, []);
 
   const handleVoiceSettingsChange = useCallback((next: VoiceSettings) => {
     setVoiceSettings(next);
@@ -450,7 +460,7 @@ function HearthWorkspace() {
   }
 
   if (!user || !profile) {
-    return <SignInScreen />;
+    return <SignInScreen theme={theme} onToggleTheme={handleToggleTheme} updater={updater} />;
   }
 
   const isInActiveGroupVoice = Boolean(
@@ -485,6 +495,8 @@ function HearthWorkspace() {
         onToggleDeafen={() => void voice.toggleDeafen()}
         onLeaveVoice={() => void voice.leaveVoice()}
         onSignOut={() => void handleSignOut()}
+        theme={theme}
+        onToggleTheme={handleToggleTheme}
         updater={updater}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
@@ -577,6 +589,7 @@ function HearthWorkspace() {
           settings={voiceSettings}
           isInVoice={Boolean(voice.activeGroupId)}
           liveMicLevel={voice.liveMicLevel}
+          updater={updater}
           onChange={handleVoiceSettingsChange}
           onClose={() => setVoiceSettingsOpen(false)}
         />

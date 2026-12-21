@@ -7,6 +7,7 @@ import {
   LogOut,
   Mic,
   MicOff,
+  Palette,
   PhoneOff,
   Plus,
   SlidersHorizontal,
@@ -16,6 +17,7 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import { formatVoiceDuration } from '../lib/constants';
+import type { AppTheme } from '../lib/theme';
 import type { AppUpdaterState } from '../hooks/useAppUpdater';
 import type { ActiveView, UserGroupIndex, UserProfile, VoicePeerRecord } from '../types/hearth';
 import { Avatar } from './Avatar';
@@ -42,6 +44,8 @@ interface SidebarProps {
   onToggleDeafen: () => void;
   onLeaveVoice: () => void;
   onSignOut: () => void;
+  theme: AppTheme;
+  onToggleTheme: () => void;
   updater?: AppUpdaterState;
   mobileOpen: boolean;
   onCloseMobile: () => void;
@@ -69,6 +73,8 @@ export function Sidebar({
   onToggleDeafen,
   onLeaveVoice,
   onSignOut,
+  theme,
+  onToggleTheme,
   updater,
   mobileOpen,
   onCloseMobile,
@@ -89,17 +95,52 @@ export function Sidebar({
     <aside className="flex h-full w-[264px] shrink-0 flex-col border-r border-[rgba(255,248,240,0.08)] bg-[#1E1C1A] text-[#EAE6E1]">
       {/* Brand Header */}
       <div className="flex h-14 shrink-0 items-center justify-between border-b border-[rgba(255,248,240,0.08)] px-4">
-        <span className="font-display text-lg font-semibold tracking-tight text-[#EAE6E1] whitespace-nowrap shrink-0">
-          Murmur
-        </span>
-        <button
-          type="button"
-          onClick={onCloseMobile}
-          className="rounded-lg p-1.5 text-[#9E9890] transition-colors hover:bg-[#262422] hover:text-[#EAE6E1] lg:hidden"
-          aria-label="Close navigation"
-        >
-          <X className="h-4 w-4" />
-        </button>
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="font-display text-lg font-semibold tracking-tight text-[#EAE6E1] whitespace-nowrap shrink-0">
+            Murmur
+          </span>
+          {updater?.currentVersion && (
+            <button
+              type="button"
+              onClick={() => void updater.checkNow()}
+              disabled={updater.status === 'checking'}
+              className="rounded px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-[#76716A] transition-colors hover:bg-[#262422] hover:text-[#EAE6E1] disabled:opacity-60"
+              title={
+                updater.status === 'checking'
+                  ? 'Checking for updates…'
+                  : updater.status === 'up-to-date'
+                    ? 'You are on the latest version'
+                    : 'Click to check for updates'
+              }
+            >
+              {updater.status === 'checking'
+                ? '…'
+                : updater.status === 'up-to-date'
+                  ? 'latest'
+                  : `v${updater.currentVersion}`}
+            </button>
+          )}
+        </div>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-[#9E9890] transition-colors hover:bg-[#262422] hover:text-[#EAE6E1]"
+            aria-label={`Switch color scheme (current: ${theme === 'midnight' ? 'Midnight' : 'Hearth'})`}
+            title={`Color scheme: ${theme === 'midnight' ? 'Midnight' : 'Hearth'} — click to switch`}
+          >
+            <Palette className="h-3.5 w-3.5 shrink-0" />
+            <span>{theme === 'midnight' ? 'Midnight' : 'Hearth'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={onCloseMobile}
+            className="rounded-lg p-1.5 text-[#9E9890] transition-colors hover:bg-[#262422] hover:text-[#EAE6E1] lg:hidden"
+            aria-label="Close navigation"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
       </div>
 
       {/* Primary Navigation & Lists */}

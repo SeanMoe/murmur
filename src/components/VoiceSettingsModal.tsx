@@ -1,5 +1,7 @@
 import { Mic, RotateCcw, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import pkg from '../../package.json';
+import type { AppUpdaterState } from '../hooks/useAppUpdater';
 import { getNativePttStatus, isTauriDesktop, setNativePttBinding } from '../lib/tauri';
 import {
   buildPttBinding,
@@ -16,6 +18,7 @@ interface VoiceSettingsModalProps {
   settings: VoiceSettings;
   isInVoice: boolean;
   liveMicLevel: number;
+  updater?: AppUpdaterState;
   onChange: (next: VoiceSettings) => void;
   onClose: () => void;
 }
@@ -24,6 +27,7 @@ export function VoiceSettingsModal({
   settings,
   isInVoice,
   liveMicLevel,
+  updater,
   onChange,
   onClose,
 }: VoiceSettingsModalProps) {
@@ -612,6 +616,47 @@ export function VoiceSettingsModal({
             <RotateCcw className="h-3.5 w-3.5" />
             <span>Reset defaults</span>
           </button>
+
+          <div className="flex items-center gap-2 text-[11px] text-[#76716A]">
+            <span className="font-mono tabular-nums">
+              v{updater?.currentVersion || pkg.version}
+            </span>
+            {isDesktop && updater && (
+              <>
+                <span aria-hidden="true">·</span>
+                {updater.availableVersion ? (
+                  <button
+                    type="button"
+                    disabled={updater.status === 'downloading' || updater.status === 'installing'}
+                    onClick={() => void updater.installUpdate()}
+                    className="font-medium text-[#6E9E87] transition-colors hover:text-[#8EC2A8] disabled:opacity-60"
+                  >
+                    {updater.status === 'downloading'
+                      ? updater.progressPercent !== null
+                        ? `Updating ${updater.progressPercent}%`
+                        : 'Updating…'
+                      : updater.status === 'installing'
+                        ? 'Installing…'
+                        : `Install v${updater.availableVersion}`}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={updater.status === 'checking'}
+                    onClick={() => void updater.checkNow()}
+                    className="transition-colors hover:text-[#EAE6E1] disabled:opacity-60"
+                  >
+                    {updater.status === 'checking'
+                      ? 'Checking…'
+                      : updater.status === 'up-to-date'
+                        ? 'Up to date'
+                        : 'Check updates'}
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+
           <button
             type="button"
             onClick={onClose}

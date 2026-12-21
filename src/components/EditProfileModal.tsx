@@ -1,5 +1,6 @@
-import { Check, Copy, Trash2, X } from 'lucide-react';
+import { Check, Copy, X } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
+import { AVATAR_PRESETS, isPresetAvatar } from '../lib/avatarPresets';
 import { SCHEMA_LIMITS } from '../lib/constants';
 import type { UserProfile } from '../types/hearth';
 import { Avatar } from './Avatar';
@@ -11,8 +12,12 @@ interface EditProfileModalProps {
 }
 
 export function EditProfileModal({ profile, onClose, onSaveProfile }: EditProfileModalProps) {
+  const initialPhoto = profile.photoURL || '';
   const [name, setName] = useState(profile.displayName);
-  const [photoURL, setPhotoURL] = useState(profile.photoURL || '');
+  const [selectedPhoto, setSelectedPhoto] = useState(initialPhoto);
+  const [customUrl, setCustomUrl] = useState(
+    initialPhoto && !isPresetAvatar(initialPhoto) ? initialPhoto : '',
+  );
   const [saving, setSaving] = useState(false);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -27,6 +32,17 @@ export function EditProfileModal({ profile, onClose, onSaveProfile }: EditProfil
     }
   };
 
+  const handleSelectBuiltIn = (value: string) => {
+    setSelectedPhoto(value);
+    setCustomUrl('');
+    setError(null);
+  };
+
+  const handleCustomUrlChange = (next: string) => {
+    setCustomUrl(next);
+    setSelectedPhoto(next.trim());
+  };
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!name.trim()) {
@@ -36,7 +52,7 @@ export function EditProfileModal({ profile, onClose, onSaveProfile }: EditProfil
     setError(null);
     setSaving(true);
     try {
-      await onSaveProfile({ displayName: name.trim(), photoURL: photoURL.trim() });
+      await onSaveProfile({ displayName: name.trim(), photoURL: selectedPhoto.trim() });
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not save profile.');
@@ -44,6 +60,8 @@ export function EditProfileModal({ profile, onClose, onSaveProfile }: EditProfil
       setSaving(false);
     }
   };
+
+  const previewName = name.trim() || profile.displayName;
 
   return (
     <div
@@ -71,11 +89,9 @@ export function EditProfileModal({ profile, onClose, onSaveProfile }: EditProfil
         </div>
 
         <div className="mt-5 flex items-center gap-3">
-          <Avatar name={name || profile.displayName} photoURL={photoURL.trim()} size="lg" />
+          <Avatar name={previewName} photoURL={selectedPhoto} size="lg" />
           <div className="min-w-0">
-            <div className="truncate text-sm font-medium text-[#EAE6E1]">
-              {name || profile.displayName}
-            </div>
+            <div className="truncate text-sm font-medium text-[#EAE6E1]">{previewName}</div>
             <button
               type="button"
               onClick={() => void handleCopyCode()}
@@ -107,34 +123,60 @@ export function EditProfileModal({ profile, onClose, onSaveProfile }: EditProfil
             />
           </div>
 
+          {/* Built-in Avatar Picker (Initials + 6 presets) */}
           <div>
-            <div className="flex items-center justify-between gap-2">
-              <label htmlFor="photo-url-input" className="block text-xs font-medium text-[#9E9890]">
-                Avatar image URL <span className="text-[#76716A]">(optional)</span>
-              </label>
-              {photoURL.trim() && (
-                <button
-                  type="button"
-                  onClick={() => setPhotoURL('')}
-                  className="inline-flex items-center gap-1 text-[11px] text-[#9E9890] transition-colors hover:text-[#EAE6E1]"
-                >
-                  <Trash2 className="h-3 w-3" />
-                  <span>Use initials</span>
-                </button>
-              )}
+            <span className="block text-xs font-medium text-[#9E9890]">Avatar</span>
+            <div className="mt-2 grid grid-cols-7 gap-1.5">
+              <button
+                type="button"
+                onClick={() => handleSelectBuiltIn('')}
+                title="Initials"
+                aria-label="Use initials avatar"
+                aria-pressed={selectedPhoto === ''}
+                className={`flex flex-col items-center justify-center rounded-lg p-1 transition-colors ${
+                  selectedPhoto === ''
+                    ? 'bg-[#262422] ring-2 ring-[#7B8FA1]'
+                    : 'hover:bg-[#262422]/70'
+                }`}
+              >
+                <Avatar name={previewName} photoURL="" size="sm" />
+              </button>
+              {AVATAR_PRESETS.map((preset) => {
+                const isSelected = selectedPhoto === preset.value;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => handleSelectBuiltIn(preset.value)}
+                    title={preset.label}
+                    aria-label={`${preset.label} avatar`}
+                    aria-pressed={isSelected}
+                    className={`flex flex-col items-center justify-center rounded-lg p-1 transition-colors ${
+                      isSelected
+                        ? 'bg-[#262422] ring-2 ring-[#7B8FA1]'
+                        : 'hover:bg-[#262422]/70'
+                    }`}
+                  >
+                    <Avatar name={preset.label} photoURL={preset.value} size="sm" />
+                  </button>
+                );
+              })}
             </div>
+          </div>
+
+          <div>
+            <label htmlFor="photo-url-input" className="block text-xs font-medium text-[#9E9890]">
+              Or custom image URL <span className="text-[#76716A]">(optional)</span>
+            </label>
             <input
               id="photo-url-input"
               type="url"
-              placeholder="Leave blank to show your initials"
+              placeholder="https://…"
               maxLength={SCHEMA_LIMITS.PHOTO_URL_MAX}
-              value={photoURL}
-              onChange={(e) => setPhotoURL(e.target.value)}
-              className="mt-1.5 h-10 w-full rounded-lg border border-[rgba(255,248,240,0.1)] bg-[#161514] px-3 text-sm text-[#EAE6E1] placeholder:text-[#76716A] outline-none transition-colors focus:border-[#7B8FA1]"
+              value={customUrl}
+              onChange={(e) => handleCustomUrlChange(e.target.value)}
+              className="mt-1.5 h-9 w-full rounded-lg border border-[rgba(255,248,240,0.1)] bg-[#161514] px-3 text-xs text-[#EAE6E1] placeholder:text-[#76716A] outline-none transition-colors focus:border-[#7B8FA1]"
             />
-            <p className="mt-1 text-[11px] text-[#76716A]">
-              Paste any direct image link (https://…), or leave empty for your letter avatar.
-            </p>
           </div>
 
           {error && (
