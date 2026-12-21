@@ -19,6 +19,7 @@ import {
 } from '../lib/constants';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { isTauriDesktop, listenNativePttState, setNativePttBinding } from '../lib/tauri';
+import { playVoiceTone } from '../lib/voiceTones';
 import type { UserProfile, VoicePeerRecord, VoiceSignalRecord } from '../types/hearth';
 import {
   eventMatchesPttMods,
@@ -207,6 +208,8 @@ export function useVoiceRoom(
   const profileRef = useRef<UserProfile | null>(profile);
   const settingsRef = useRef<VoiceSettings>(settings);
   const handledSignalsRef = useRef<Set<string>>(new Set());
+  const prevPeerUidsRef = useRef<Set<string>>(new Set());
+  const peerSnapshotReadyRef = useRef(false);
 
   useEffect(() => {
     profileRef.current = profile;
@@ -651,7 +654,24 @@ export function useVoiceRoom(
         if (pc.connectionState === 'connected') {
           void applySenderBitrate(pc, settingsRef.current.opusBitrateKbps);
         } else if (pc.connectionState === 'failed') {
-          pc.restartIce();
+          const me = profileRef.current;
+          if (me && me.uid < remoteUid && !entry.makingOffer && activeGroupRef.current === groupId) {
+            entry.makingOffer = true;
+            void (async () => {
+              try {
+                const offer = await pc.createOffer({ offerToReceiveAudio: true, iceRestart: true });
+                await pc.setLocalDescription(offer);
+                await sendSignal(groupId, remoteUid, 'offer', {
+                  sdpType: offer.type,
+                  sdp: offer.sdp || '',
+                });
+              } catch (error) {
+                console.warn('Could not restart WebRTC ICE connection', error);
+              } finally {
+                entry.makingOffer = false;
+              }
+            })();
+          }
         }
       };
 
@@ -696,11 +716,20 @@ export function useVoiceRoom(
     setPttActive(false);
     setLiveMicLevel(0);
     handledSignalsRef.current.clear();
+    prevPeerUidsRef.current.clear();
+    peerSnapshotReadyRef.current = false;
   }, [closePeerConnection]);
 
   const leaveVoice = useCallback(async () => {
     const groupId = activeGroupRef.current;
     const me = profileRef.current;
+    if (groupId && !deafenedRef.current) {
+      playVoiceTone(
+        'leave',
+        settingsRef.current.outputVolume,
+        settingsRef.current.outputDeviceId,
+      );
+    }
     activeGroupRef.current = null;
     joinedAtMsRef.current = null;
     setActiveGroupId(null);
@@ -864,6 +893,13 @@ export function useVoiceRoom(
       }
 
       setJoining(false);
+      if (!deafenedRef.current) {
+        playVoiceTone(
+          'join',
+          settingsRef.current.outputVolume,
+          settingsRef.current.outputDeviceId,
+        );
+      }
     },
     [cleanupMediaAndConnections, leaveVoice, setSpeakingForUid],
   );
@@ -985,6 +1021,43 @@ export function useVoiceRoom(
         setPeers(activePeers);
 
         const activeUids = new Set(activePeers.map((p) => p.uid));
+
+        // Play subtle tones when other peers join or leave the active voice room
+        if (!peerSnapshotReadyRef.current) {
+          peerSnapshotReadyRef.current = true;
+          prevPeerUidsRef.current = activeUids;
+        } else {
+          let peerJoined = false;
+          let peerLeft = false;
+          activeUids.forEach((uid) => {
+            if (uid !== myUid && !prevPeerUidsRef.current.has(uid)) {
+              peerJoined = true;
+            }
+          });
+          prevPeerUidsRef.current.forEach((uid) => {
+            if (uid !== myUid && !activeUids.has(uid)) {
+              peerLeft = true;
+            }
+          });
+          prevPeerUidsRef.current = activeUids;
+
+          if (!deafenedRef.current) {
+            if (peerJoined) {
+              playVoiceTone(
+                'join',
+                settingsRef.current.outputVolume,
+                settingsRef.current.outputDeviceId,
+              );
+            } else if (peerLeft) {
+              playVoiceTone(
+                'leave',
+                settingsRef.current.outputVolume,
+                settingsRef.current.outputDeviceId,
+              );
+            }
+          }
+        }
+
         Object.keys(peerConnectionsRef.current).forEach((remoteUid) => {
           if (!activeUids.has(remoteUid)) {
             closePeerConnection(remoteUid);

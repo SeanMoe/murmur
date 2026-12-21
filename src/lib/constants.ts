@@ -38,8 +38,8 @@ export const EMOJI_MAP: Record<EmojiKey, string> = {
   check: '✅',
 };
 
-export const VOICE_HEARTBEAT_INTERVAL_MS = 20_000;
-export const VOICE_PEER_STALE_MS = 65_000;
+export const VOICE_HEARTBEAT_INTERVAL_MS = 60_000;
+export const VOICE_PEER_STALE_MS = 135_000;
 
 export function pairIdFor(a: string, b: string): string {
   return a < b ? `${a}_${b}` : `${b}_${a}`;

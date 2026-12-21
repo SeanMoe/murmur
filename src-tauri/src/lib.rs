@@ -23,6 +23,47 @@ fn is_allowed_popup_url(url: &tauri::Url) -> bool {
     }
 }
 
+#[cfg(windows)]
+fn configure_windows_mic_permission(window: &tauri::WebviewWindow) {
+    use webview2_com::{
+        take_pwstr,
+        Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+            COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+        },
+        PermissionRequestedEventHandler,
+    };
+    use windows_core::PWSTR;
+
+    let _ = window.with_webview(|platform_webview| unsafe {
+        let Ok(core) = platform_webview.controller().CoreWebView2() else {
+            return;
+        };
+        let mut token: i64 = 0;
+        let handler = PermissionRequestedEventHandler::create(Box::new(|_, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+            args.PermissionKind(&mut kind)?;
+            if kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE {
+                let mut uri_ptr = PWSTR::null();
+                args.Uri(&mut uri_ptr)?;
+                let uri = take_pwstr(uri_ptr);
+                if uri.starts_with("http://tauri.localhost")
+                    || uri.starts_with("https://tauri.localhost")
+                    || uri.starts_with("http://localhost:")
+                    || uri.starts_with("http://127.0.0.1:")
+                {
+                    args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW)?;
+                }
+            }
+            Ok(())
+        }));
+        let _ = core.add_PermissionRequested(&handler, &mut token);
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -36,7 +77,7 @@ pub fn run() {
         .setup(|app| {
             ptt::spawn_listener(app.handle().clone());
 
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+            let main_window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("Murmur")
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(820.0, 560.0)
@@ -50,6 +91,12 @@ pub fn run() {
                     }
                 })
                 .build()?;
+
+            #[cfg(windows)]
+            configure_windows_mic_permission(&main_window);
+
+            #[cfg(not(windows))]
+            let _ = main_window;
 
             Ok(())
         })
