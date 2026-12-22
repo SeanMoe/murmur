@@ -110,6 +110,9 @@ export interface UseVoiceRoomResult {
   muted: boolean;
   deafened: boolean;
   joining: boolean;
+  joiningGroupId: string | null;
+  joiningGroupName: string;
+  joiningStage: string | null;
   elapsedSeconds: number;
   liveMicLevel: number;
   pttActive: boolean;
@@ -246,22 +249,38 @@ function getMicConstraints(settings: VoiceSettings): MediaTrackConstraints {
   };
 }
 
-async function waitForIceGathering(pc: RTCPeerConnection, timeoutMs = 1100): Promise<void> {
+async function waitForIceGathering(pc: RTCPeerConnection, timeoutMs = 550): Promise<void> {
   if (pc.iceGatheringState === 'complete') return;
   await new Promise<void>((resolve) => {
     let settled = false;
+    let earlyTimer: number | null = null;
     const finish = () => {
       if (settled) return;
       settled = true;
-      window.clearTimeout(timer);
+      window.clearTimeout(hardTimer);
+      if (earlyTimer !== null) window.clearTimeout(earlyTimer);
       pc.removeEventListener('icegatheringstatechange', onStateChange);
+      pc.removeEventListener('icecandidate', onCandidate);
       resolve();
     };
     const onStateChange = () => {
       if (pc.iceGatheringState === 'complete') finish();
     };
-    const timer = window.setTimeout(finish, timeoutMs);
+    const onCandidate = (event: RTCPeerConnectionIceEvent) => {
+      if (!event.candidate) {
+        finish();
+        return;
+      }
+      // Once we have a public reflexive or relay candidate, wait just 120ms for any siblings
+      // instead of blocking a full second on unused network interfaces
+      const cand = event.candidate.candidate || '';
+      if (earlyTimer === null && (cand.includes(' typ srflx ') || cand.includes(' typ relay '))) {
+        earlyTimer = window.setTimeout(finish, 120);
+      }
+    };
+    const hardTimer = window.setTimeout(finish, timeoutMs);
     pc.addEventListener('icegatheringstatechange', onStateChange);
+    pc.addEventListener('icecandidate', onCandidate);
   });
 }
 
@@ -276,6 +295,9 @@ export function useVoiceRoom(
   const [muted, setMuted] = useState(false);
   const [deafened, setDeafened] = useState(false);
   const [joining, setJoining] = useState(false);
+  const [joiningGroupId, setJoiningGroupId] = useState<string | null>(null);
+  const [joiningGroupName, setJoiningGroupName] = useState('');
+  const [joiningStage, setJoiningStage] = useState<string | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [liveMicLevel, setLiveMicLevel] = useState(0);
   const [pttActive, setPttActive] = useState(false);
@@ -358,9 +380,11 @@ export function useVoiceRoom(
   }, [profile]);
 
   // Clean up any orphaned Firestore voice presence left behind by a previous crash or update
+  // and pre-warm Cloudflare TURN credentials so clicking Join Voice feels instant
   useEffect(() => {
     const uid = profile?.uid;
     if (!uid) return;
+    void fetchTurnIceServers().catch(() => undefined);
     const leftoverGroupId = loadActiveVoiceGroup(uid);
     if (!leftoverGroupId || activeGroupRef.current === leftoverGroupId) return;
     saveActiveVoiceGroup(uid, null);
@@ -398,6 +422,7 @@ export function useVoiceRoom(
           muted: mutedRef.current,
           deafened: deafenedRef.current,
           screenShare: localScreenMetaRef.current,
+          watchingUid: watchingUidRef.current,
         }),
       );
     } catch {
@@ -756,6 +781,9 @@ export function useVoiceRoom(
     }
 
     const sessionId = sfuSessionIdRef.current;
+    if (closeOnSfu) {
+      sendRoomSync();
+    }
     if (closeOnSfu && sessionId && mids.length > 0) {
       void sfuTracksClose(sessionId, {
         tracks: mids.map((mid) => ({ mid })),
@@ -1099,6 +1127,10 @@ export function useVoiceRoom(
     }
     activeGroupRef.current = null;
     joinedAtMsRef.current = null;
+    setJoining(false);
+    setJoiningGroupId(null);
+    setJoiningGroupName('');
+    setJoiningStage(null);
     setActiveGroupId(null);
     setActiveGroupName('');
     setPeers([]);
@@ -1128,16 +1160,29 @@ export function useVoiceRoom(
       const currentSettings = settingsRef.current;
       setVoiceError(null);
       setJoining(true);
+      setJoiningGroupId(groupId);
+      setJoiningGroupName(groupName);
+      setJoiningStage('Opening microphone…');
 
       if (activeGroupRef.current) {
         await leaveVoice();
+        setJoining(true);
+        setJoiningGroupId(groupId);
+        setJoiningGroupName(groupName);
+        setJoiningStage('Opening microphone…');
       }
 
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         setJoining(false);
+        setJoiningGroupId(null);
+        setJoiningGroupName('');
+        setJoiningStage(null);
         setVoiceError('Microphone audio is not supported in this browser.');
         return;
       }
+
+      // Kick off Cloudflare TURN + SFU session setup in parallel with microphone acquisition
+      const sfuBootstrapPromise = Promise.all([fetchTurnIceServers(), createSfuSession()]);
 
       let rawStream: MediaStream;
       try {
@@ -1146,7 +1191,11 @@ export function useVoiceRoom(
           video: false,
         });
       } catch (error) {
+        void sfuBootstrapPromise.catch(() => undefined);
         setJoining(false);
+        setJoiningGroupId(null);
+        setJoiningGroupName('');
+        setJoiningStage(null);
         const name = error instanceof Error ? error.name : '';
         if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
           setVoiceError('Microphone permission was denied. Allow mic access to join voice.');
@@ -1157,6 +1206,8 @@ export function useVoiceRoom(
         }
         return;
       }
+
+      setJoiningStage('Connecting to voice server…');
 
       // Build processed outgoing audio graph: raw -> inputGain -> analyser -> gateGain -> destination
       const AudioCtx = getAudioContextCtor();
@@ -1233,23 +1284,20 @@ export function useVoiceRoom(
       }
 
       activeGroupRef.current = groupId;
-      joinedAtMsRef.current = Date.now();
-      setActiveGroupId(groupId);
-      setActiveGroupName(groupName);
       setMuted(false);
       setDeafened(false);
       setElapsedSeconds(0);
 
       try {
-        // 1. Fetch Cloudflare TURN + STUN credentials and create SFU session in parallel
-        const [iceServers, { sessionId }] = await Promise.all([
-          fetchTurnIceServers(),
-          createSfuSession(),
-        ]);
+        // 1. Await Cloudflare TURN + STUN credentials and SFU session (already started in parallel)
+        const [iceServers, { sessionId }] = await sfuBootstrapPromise;
 
         if (activeGroupRef.current !== groupId) {
           cleanupMediaAndConnections();
           setJoining(false);
+          setJoiningGroupId(null);
+          setJoiningGroupName('');
+          setJoiningStage(null);
           return;
         }
 
@@ -1341,9 +1389,10 @@ export function useVoiceRoom(
         const voiceTransceiver = pc.addTransceiver(outgoingTrack, { direction: 'sendonly' });
         voiceSenderRef.current = voiceTransceiver.sender;
 
+        setJoiningStage('Negotiating audio…');
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
-        await waitForIceGathering(pc, 1100);
+        await waitForIceGathering(pc, 550);
 
         if (!voiceTransceiver.mid || !pc.localDescription) {
           throw new Error('Could not prepare WebRTC offer for Cloudflare SFU.');
@@ -1370,24 +1419,31 @@ export function useVoiceRoom(
         await pc.setRemoteDescription(publishRes.sessionDescription);
         void applyVoiceAudioBitrate(voiceTransceiver.sender, currentSettings.opusBitrateKbps);
 
-        // 3. Register lightweight Firestore presence doc (for Sidebar room counts)
+        setJoiningStage('Entering room…');
+        // 3 & 4. Register Firestore presence and connect RoomCoordinator WebSocket in parallel
         const peerRef = doc(db, 'groups', groupId, 'voicePeers', me.uid);
-        await deleteDoc(peerRef).catch(() => undefined);
-        await setDoc(peerRef, {
-          uid: me.uid,
-          groupId,
-          displayName: me.displayName.slice(0, SCHEMA_LIMITS.DISPLAY_NAME_MAX),
-          photoURL: (me.photoURL || '').slice(0, SCHEMA_LIMITS.PHOTO_URL_MAX),
-          muted: false,
-          deafened: false,
-          speaking: false,
-          joinedAt: serverTimestamp(),
-          heartbeatAt: serverTimestamp(),
-        });
+        const firestorePresenceTask = deleteDoc(peerRef)
+          .catch(() => undefined)
+          .then(() =>
+            setDoc(peerRef, {
+              uid: me.uid,
+              groupId,
+              displayName: me.displayName.slice(0, SCHEMA_LIMITS.DISPLAY_NAME_MAX),
+              photoURL: (me.photoURL || '').slice(0, SCHEMA_LIMITS.PHOTO_URL_MAX),
+              muted: false,
+              deafened: false,
+              speaking: false,
+              joinedAt: serverTimestamp(),
+              heartbeatAt: serverTimestamp(),
+            }),
+          );
+
+        await Promise.all([firestorePresenceTask, connectRoomWebSocket(groupId)]);
         saveActiveVoiceGroup(me.uid, groupId);
 
-        // 4. Connect to Cloudflare Durable Object RoomCoordinator for live SFU track discovery
-        await connectRoomWebSocket(groupId);
+        joinedAtMsRef.current = Date.now();
+        setActiveGroupId(groupId);
+        setActiveGroupName(groupName);
       } catch (error) {
         console.error('Failed to join Cloudflare Realtime SFU voice room', error);
         cleanupMediaAndConnections();
@@ -1396,6 +1452,9 @@ export function useVoiceRoom(
         setActiveGroupId(null);
         setActiveGroupName('');
         setJoining(false);
+        setJoiningGroupId(null);
+        setJoiningGroupName('');
+        setJoiningStage(null);
         setVoiceError(
           error instanceof Error && error.message
             ? error.message
@@ -1405,6 +1464,9 @@ export function useVoiceRoom(
       }
 
       setJoining(false);
+      setJoiningGroupId(null);
+      setJoiningGroupName('');
+      setJoiningStage(null);
       if (!deafenedRef.current) {
         playVoiceTone(
           'join',
@@ -1645,6 +1707,7 @@ export function useVoiceRoom(
       watchingUidRef.current = streamerUid;
       setWatchingUid(streamerUid);
       watchedMediaStreamRef.current = new MediaStream();
+      sendRoomSync();
 
       const videoTrackName = target.screenShare.videoTrackName;
       const audioTrackName = target.screenShare.audioTrackName;
@@ -1919,6 +1982,9 @@ export function useVoiceRoom(
     muted,
     deafened,
     joining,
+    joiningGroupId,
+    joiningGroupName,
+    joiningStage,
     elapsedSeconds,
     liveMicLevel,
     pttActive,

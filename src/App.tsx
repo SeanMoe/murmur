@@ -619,6 +619,10 @@ function HearthWorkspace() {
         dmUnreadCounts={dmUnreadCounts}
         voiceActiveGroupId={voice.activeGroupId}
         voiceActiveGroupName={voice.activeGroupName}
+        voiceJoining={voice.joining}
+        voiceJoiningGroupName={voice.joiningGroupName}
+        voiceJoiningStage={voice.joiningStage}
+        voiceConnectionState={voice.connectionState}
         voiceMuted={voice.muted}
         voiceDeafened={voice.deafened}
         voiceElapsedSeconds={voice.elapsedSeconds}
@@ -688,6 +692,9 @@ function HearthWorkspace() {
             voice.activeGroupId && voice.activeGroupId !== activeGroupDoc.id,
           )}
           voiceJoining={voice.joining}
+          voiceJoiningGroupId={voice.joiningGroupId}
+          voiceJoiningStage={voice.joiningStage}
+          voiceConnectionState={voice.connectionState}
           voiceMuted={voice.muted}
           voiceDeafened={voice.deafened}
           voiceElapsedSeconds={voice.elapsedSeconds}

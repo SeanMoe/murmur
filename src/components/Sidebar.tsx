@@ -4,6 +4,7 @@ import {
   Copy,
   HeadphoneOff,
   Headphones,
+  Loader2,
   LogOut,
   MessageSquare,
   Mic,
@@ -37,6 +38,10 @@ interface SidebarProps {
   dmUnreadCounts: Record<string, number>;
   voiceActiveGroupId: string | null;
   voiceActiveGroupName: string;
+  voiceJoining: boolean;
+  voiceJoiningGroupName: string;
+  voiceJoiningStage: string | null;
+  voiceConnectionState: RTCPeerConnectionState | 'idle';
   voiceMuted: boolean;
   voiceDeafened: boolean;
   voiceElapsedSeconds: number;
@@ -74,6 +79,10 @@ export function Sidebar({
   dmUnreadCounts,
   voiceActiveGroupId,
   voiceActiveGroupName,
+  voiceJoining,
+  voiceJoiningGroupName,
+  voiceJoiningStage,
+  voiceConnectionState,
   voiceMuted,
   voiceDeafened,
   voiceElapsedSeconds,
@@ -480,6 +489,25 @@ export function Sidebar({
         </div>
       </nav>
 
+      {/* Docked Connecting Voice Bar (visible while establishing SFU connection) */}
+      {voiceJoining && !voiceActiveGroupId && (
+        <div className="shrink-0 border-t border-[rgba(255,248,240,0.08)] bg-[#191816] px-3 py-2.5">
+          <div className="flex items-center gap-2">
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#7B8FA1]" aria-hidden="true" />
+            <div className="min-w-0 flex-1">
+              <span className="block truncate text-xs font-medium text-[#EAE6E1]">
+                {voiceJoiningStage || 'Connecting to voice…'}
+              </span>
+              {voiceJoiningGroupName && (
+                <span className="mt-0.5 block truncate text-[11px] text-[#9E9890]">
+                  {voiceJoiningGroupName}
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Docked Active Voice Bar (only visible while connected) */}
       {voiceActiveGroupId && (
         <div
@@ -536,14 +564,23 @@ export function Sidebar({
               className="min-w-0 flex-1 text-left"
             >
               <span className="flex items-center gap-1.5 text-xs font-medium text-[#6E9E87]">
-                <Volume2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span className="truncate">In voice</span>
-                <span aria-hidden="true" className="text-[#76716A]">
-                  ·
-                </span>
-                <span className="font-mono text-[11px] tabular-nums text-[#9E9890]">
-                  {formatVoiceDuration(voiceElapsedSeconds)}
-                </span>
+                {voiceConnectionState === 'connecting' || voiceConnectionState === 'new' ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#7B8FA1]" aria-hidden="true" />
+                    <span className="truncate text-[#7B8FA1]">Linking…</span>
+                  </>
+                ) : (
+                  <>
+                    <Volume2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span className="truncate">In voice</span>
+                    <span aria-hidden="true" className="text-[#76716A]">
+                      ·
+                    </span>
+                    <span className="font-mono text-[11px] tabular-nums text-[#9E9890]">
+                      {formatVoiceDuration(voiceElapsedSeconds)}
+                    </span>
+                  </>
+                )}
               </span>
               <span className="mt-0.5 block truncate text-xs text-[#9E9890]">
                 {voiceActiveGroupName}

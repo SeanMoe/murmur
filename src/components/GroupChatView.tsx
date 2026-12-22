@@ -3,6 +3,7 @@ import {
   Copy,
   HeadphoneOff,
   Headphones,
+  Loader2,
   LogOut,
   Menu,
   Mic,
@@ -70,6 +71,9 @@ interface GroupChatViewProps {
   isInThisVoiceRoom: boolean;
   isInAnotherVoiceRoom: boolean;
   voiceJoining: boolean;
+  voiceJoiningGroupId: string | null;
+  voiceJoiningStage: string | null;
+  voiceConnectionState: RTCPeerConnectionState | 'idle';
   voiceMuted: boolean;
   voiceDeafened: boolean;
   voiceElapsedSeconds: number;
@@ -140,6 +144,9 @@ export function GroupChatView({
   isInThisVoiceRoom,
   isInAnotherVoiceRoom,
   voiceJoining,
+  voiceJoiningGroupId,
+  voiceJoiningStage,
+  voiceConnectionState,
   voiceMuted,
   voiceDeafened,
   voiceElapsedSeconds,
@@ -491,14 +498,22 @@ export function GroupChatView({
           }}
         >
           <div className="flex min-w-0 flex-1 items-center gap-3">
-            <Volume2
-              className={`h-4 w-4 shrink-0 ${
-                voicePeers.length > 0 || isInThisVoiceRoom ? 'text-[#6E9E87]' : 'text-[#76716A]'
-              }`}
-              aria-hidden="true"
-            />
+            {voiceJoining && voiceJoiningGroupId === group.id ? (
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#7B8FA1]" aria-hidden="true" />
+            ) : (
+              <Volume2
+                className={`h-4 w-4 shrink-0 ${
+                  voicePeers.length > 0 || isInThisVoiceRoom ? 'text-[#6E9E87]' : 'text-[#76716A]'
+                }`}
+                aria-hidden="true"
+              />
+            )}
 
-            {voicePeers.length === 0 ? (
+            {voiceJoining && voiceJoiningGroupId === group.id ? (
+              <span className="truncate text-xs font-medium text-[#EAE6E1]">
+                {voiceJoiningStage || 'Connecting to voice…'}
+              </span>
+            ) : voicePeers.length === 0 ? (
               <span className="truncate text-xs text-[#9E9890]">
                 Voice room open · Drop in anytime
               </span>
@@ -538,9 +553,16 @@ export function GroupChatView({
                   );
                 })}
                 {isInThisVoiceRoom && (
-                  <span className="font-mono text-[11px] tabular-nums text-[#76716A] whitespace-nowrap shrink-0">
-                    {formatVoiceDuration(voiceElapsedSeconds)}
-                  </span>
+                  voiceConnectionState === 'connecting' || voiceConnectionState === 'new' ? (
+                    <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-[#7B8FA1] whitespace-nowrap">
+                      <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                      <span>Linking…</span>
+                    </span>
+                  ) : (
+                    <span className="font-mono text-[11px] tabular-nums text-[#76716A] whitespace-nowrap shrink-0">
+                      {formatVoiceDuration(voiceElapsedSeconds)}
+                    </span>
+                  )
                 )}
               </div>
             )}
@@ -645,9 +667,13 @@ export function GroupChatView({
                 type="button"
                 disabled={voiceJoining}
                 onClick={() => void onJoinVoice()}
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#6E9E87]/20 px-3.5 text-xs font-medium text-[#8EC2A8] transition-colors hover:bg-[#6E9E87]/30 disabled:opacity-60 whitespace-nowrap shrink-0"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#6E9E87]/20 px-3.5 text-xs font-medium text-[#8EC2A8] transition-colors hover:bg-[#6E9E87]/30 disabled:opacity-75 whitespace-nowrap shrink-0"
               >
-                <Volume2 className="h-3.5 w-3.5" />
+                {voiceJoining ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Volume2 className="h-3.5 w-3.5" />
+                )}
                 <span>
                   {voiceJoining
                     ? 'Connecting…'

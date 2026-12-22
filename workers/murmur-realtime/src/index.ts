@@ -3,6 +3,9 @@ import { DurableObject } from 'cloudflare:workers';
 export interface Env {
   ROOMS: DurableObjectNamespace<RoomCoordinator>;
   FIREBASE_PROJECT_ID: string;
+  CF_ACCOUNT_ID?: string;
+  CF_ANALYTICS_TOKEN?: string;
+  MONTHLY_BUDGET_DOLLARS?: string;
   SFU_APP_ID: string;
   SFU_APP_SECRET: string;
   TURN_KEY_ID: string;
@@ -34,6 +37,8 @@ export interface RoomPeerState {
   muted: boolean;
   deafened: boolean;
   screenShare: ScreenShareMeta | null;
+  watchingUid?: string | null;
+  lastMeteredAt?: number;
   updatedAt: number;
 }
 
@@ -46,19 +51,61 @@ interface ClientSyncMessage {
   muted?: boolean;
   deafened?: boolean;
   screenShare?: ScreenShareMeta | null;
+  watchingUid?: string | null;
 }
 
 interface ClientPingMessage {
   type: 'ping';
 }
 
+interface MonthlyBudgetStatus {
+  month: string;
+  usedBytes: number;
+  usedGb: number;
+  freeTierGb: number;
+  videoCapGb: number;
+  hardCapGb: number;
+  budgetDollars: number;
+  estimatedSpendDollars: number;
+  status: 'ok' | 'video-capped' | 'capped';
+  source: 'graphql' | 'estimated';
+}
+
 const RTC_API_BASE = 'https://rtc.live.cloudflare.com/v1';
+const CF_GRAPHQL_URL = 'https://api.cloudflare.com/client/v4/graphql';
 const FIREBASE_JWKS_URL =
   'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
 
-// Isolate-scoped caches (safe across requests within the same isolate)
+// Cloudflare Realtime pricing: 1,000 GB free / month, then $0.05/GB egress
+const FREE_TIER_GB = 1000;
+const PRICE_PER_GB_DOLLARS = 0.05;
+const BYTES_PER_GB = 1_000_000_000;
+const BUDGET_DO_NAME = '__monthly_budget__';
+
+// Isolate-scoped caches
 let cachedJwks: { keys: JsonWebKey[]; expiresAt: number } | null = null;
 let turnLookupCookie: string | undefined;
+let cachedGraphqlUsage: { month: string; bytes: number; expiresAt: number } | null = null;
+let cachedBudgetCheck: { status: MonthlyBudgetStatus; expiresAt: number } | null = null;
+
+function currentUtcMonth(): string {
+  const now = new Date();
+  return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+function getBudgetThresholds(env: Env): {
+  budgetDollars: number;
+  videoCapGb: number;
+  hardCapGb: number;
+} {
+  const parsed = Number(env.MONTHLY_BUDGET_DOLLARS);
+  const budgetDollars = Number.isFinite(parsed) && parsed >= 0 ? parsed : 5;
+  const paidGbAllowed = Math.floor(budgetDollars / PRICE_PER_GB_DOLLARS);
+  // Keep a 20 GB ($1) safety buffer under the hard cap, and pause high-bitrate video first at 50% of paid allowance
+  const hardCapGb = FREE_TIER_GB + Math.max(0, paidGbAllowed - 20);
+  const videoCapGb = FREE_TIER_GB + Math.max(0, Math.floor(paidGbAllowed * 0.5));
+  return { budgetDollars, videoCapGb, hardCapGb };
+}
 
 function buildCorsHeaders(request: Request): Record<string, string> {
   const origin = request.headers.get('Origin') || '*';
@@ -71,11 +118,7 @@ function buildCorsHeaders(request: Request): Record<string, string> {
   };
 }
 
-function jsonResponse(
-  request: Request,
-  body: unknown,
-  status = 200,
-): Response {
+function jsonResponse(request: Request, body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
@@ -86,7 +129,8 @@ function jsonResponse(
 }
 
 function base64UrlToUint8Array(input: string): Uint8Array {
-  const padded = input.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (input.length % 4)) % 4);
+  const padded =
+    input.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (input.length % 4)) % 4);
   const binary = atob(padded);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) {
@@ -208,10 +252,138 @@ function isValidSafeId(value: string): boolean {
   return /^[a-zA-Z0-9_-]{1,128}$/.test(value);
 }
 
-async function generateTurnIceServers(
-  env: Env,
-  uid: string,
-): Promise<Response> {
+async function queryExactCloudflareMonthlyEgressBytes(env: Env): Promise<number | null> {
+  if (!env.CF_ANALYTICS_TOKEN || !env.CF_ACCOUNT_ID) return null;
+
+  const month = currentUtcMonth();
+  const now = Date.now();
+  if (cachedGraphqlUsage && cachedGraphqlUsage.month === month && cachedGraphqlUsage.expiresAt > now) {
+    return cachedGraphqlUsage.bytes;
+  }
+
+  const dateFrom = `${month}-01`;
+  const dateTo = new Date().toISOString().slice(0, 10);
+
+  try {
+    const res = await fetch(CF_GRAPHQL_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${env.CF_ANALYTICS_TOKEN}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        query: `query($accountTag: String!, $dateFrom: Date!, $dateTo: Date!) {
+          viewer {
+            accounts(filter: { accountTag: $accountTag }) {
+              callsUsageAdaptiveGroups(limit: 100, filter: { date_geq: $dateFrom, date_leq: $dateTo }) {
+                sum { egressBytes }
+              }
+              callsTurnUsageAdaptiveGroups(limit: 100, filter: { date_geq: $dateFrom, date_leq: $dateTo }) {
+                sum { egressBytes }
+              }
+            }
+          }
+        }`,
+        variables: { accountTag: env.CF_ACCOUNT_ID, dateFrom, dateTo },
+      }),
+    });
+
+    if (!res.ok) return null;
+    const json = (await res.json()) as {
+      data?: {
+        viewer?: {
+          accounts?: Array<{
+            callsUsageAdaptiveGroups?: Array<{ sum?: { egressBytes?: number } }>;
+            callsTurnUsageAdaptiveGroups?: Array<{ sum?: { egressBytes?: number } }>;
+          }>;
+        };
+      };
+    };
+
+    const acct = json.data?.viewer?.accounts?.[0];
+    if (!acct) return null;
+
+    let total = 0;
+    for (const row of acct.callsUsageAdaptiveGroups || []) {
+      total += Number(row.sum?.egressBytes || 0);
+    }
+    for (const row of acct.callsTurnUsageAdaptiveGroups || []) {
+      total += Number(row.sum?.egressBytes || 0);
+    }
+
+    cachedGraphqlUsage = { month, bytes: total, expiresAt: now + 5 * 60 * 1000 };
+    return total;
+  } catch {
+    return null;
+  }
+}
+
+async function getMonthlyBudgetStatus(env: Env, bypassCache = false): Promise<MonthlyBudgetStatus> {
+  const now = Date.now();
+  if (!bypassCache && cachedBudgetCheck && cachedBudgetCheck.expiresAt > now) {
+    return cachedBudgetCheck.status;
+  }
+
+  const month = currentUtcMonth();
+  const { budgetDollars, videoCapGb, hardCapGb } = getBudgetThresholds(env);
+
+  let estimatedBytes = 0;
+  try {
+    const budgetStub = env.ROOMS.getByName(BUDGET_DO_NAME);
+    const res = await budgetStub.fetch('https://internal/budget/status');
+    if (res.ok) {
+      const data = (await res.json()) as { bytes?: number };
+      estimatedBytes = Number(data.bytes || 0);
+    }
+  } catch {
+    // Fall through with 0
+  }
+
+  const exactBytes = await queryExactCloudflareMonthlyEgressBytes(env);
+  const usedBytes = exactBytes !== null ? Math.max(exactBytes, estimatedBytes) : estimatedBytes;
+  const usedGb = Number((usedBytes / BYTES_PER_GB).toFixed(3));
+  const billableGb = Math.max(0, usedGb - FREE_TIER_GB);
+  const estimatedSpendDollars = Number((billableGb * PRICE_PER_GB_DOLLARS).toFixed(2));
+
+  let status: 'ok' | 'video-capped' | 'capped' = 'ok';
+  if (usedGb >= hardCapGb) {
+    status = 'capped';
+  } else if (usedGb >= videoCapGb) {
+    status = 'video-capped';
+  }
+
+  const result: MonthlyBudgetStatus = {
+    month,
+    usedBytes,
+    usedGb,
+    freeTierGb: FREE_TIER_GB,
+    videoCapGb,
+    hardCapGb,
+    budgetDollars,
+    estimatedSpendDollars,
+    status,
+    source: exactBytes !== null ? 'graphql' : 'estimated',
+  };
+
+  cachedBudgetCheck = { status: result, expiresAt: now + 30_000 };
+  return result;
+}
+
+async function recordEstimatedEgressBytes(env: Env, bytes: number): Promise<void> {
+  if (!Number.isFinite(bytes) || bytes <= 0) return;
+  try {
+    const budgetStub = env.ROOMS.getByName(BUDGET_DO_NAME);
+    await budgetStub.fetch('https://internal/budget/add', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bytes }),
+    });
+  } catch {
+    // Best-effort metering
+  }
+}
+
+async function generateTurnIceServers(env: Env, uid: string): Promise<Response> {
   const headers: Record<string, string> = {
     Authorization: `Bearer ${env.TURN_KEY_API_TOKEN}`,
     'Content-Type': 'application/json',
@@ -266,6 +438,37 @@ async function proxySfu(
 export class RoomCoordinator extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS monthly_egress (
+          month TEXT PRIMARY KEY,
+          bytes REAL NOT NULL DEFAULT 0,
+          updated_at INTEGER NOT NULL DEFAULT 0
+        )
+      `);
+    });
+  }
+
+  private getStoredMonthBytes(month: string): number {
+    const rows = this.ctx.storage.sql
+      .exec<{ bytes: number }>('SELECT bytes FROM monthly_egress WHERE month = ?', month)
+      .toArray();
+    return rows.length > 0 ? Number(rows[0].bytes || 0) : 0;
+  }
+
+  private addStoredMonthBytes(month: string, deltaBytes: number): number {
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO monthly_egress (month, bytes, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(month) DO UPDATE SET
+         bytes = bytes + excluded.bytes,
+         updated_at = excluded.updated_at`,
+      month,
+      deltaBytes,
+      now,
+    );
+    return this.getStoredMonthBytes(month);
   }
 
   private collectPeers(): RoomPeerState[] {
@@ -295,7 +498,61 @@ export class RoomCoordinator extends DurableObject<Env> {
     }
   }
 
+  private meterSocketEgress(ws: WebSocket): void {
+    const att = ws.deserializeAttachment() as RoomPeerState | null;
+    if (!att || !att.uid) return;
+    const now = Date.now();
+    const prevTs = att.lastMeteredAt || att.updatedAt || now;
+    const dtSec = Math.max(0, Math.min(90, (now - prevTs) / 1000));
+    if (dtSec < 1) return;
+
+    const peers = this.collectPeers();
+    const remoteVoiceCount = Math.max(0, peers.length - 1);
+    // Conservative voice egress: ~64 kbps = 8,000 bytes/sec per remote voice track
+    let bytes = remoteVoiceCount * 8_000 * dtSec;
+
+    // Conservative video egress for active remote streams in the room
+    const activeStreamers = peers.filter(
+      (p) => p.uid !== att.uid && p.screenShare && p.screenShare.videoTrackName,
+    );
+    if (activeStreamers.length > 0 && att.watchingUid) {
+      const watched = activeStreamers.find((s) => s.uid === att.watchingUid);
+      if (watched?.screenShare) {
+        const { height, fps } = watched.screenShare;
+        const bitrateBps =
+          height >= 1000 && fps >= 50
+            ? 8_000_000
+            : height >= 1000 || fps >= 50
+              ? 4_500_000
+              : 2_500_000;
+        bytes += (bitrateBps / 8) * dtSec;
+      }
+    }
+
+    att.lastMeteredAt = now;
+    ws.serializeAttachment(att);
+
+    if (bytes > 0) {
+      this.ctx.waitUntil(recordEstimatedEgressBytes(this.env, bytes));
+    }
+  }
+
   async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+
+    // Internal monthly budget ledger routes (invoked only on the __monthly_budget__ DO instance)
+    if (url.pathname === '/budget/status' && request.method === 'GET') {
+      const month = currentUtcMonth();
+      return Response.json({ month, bytes: this.getStoredMonthBytes(month) });
+    }
+    if (url.pathname === '/budget/add' && request.method === 'POST') {
+      const month = currentUtcMonth();
+      const body = (await request.json().catch(() => ({}))) as { bytes?: number };
+      const delta = Number(body.bytes || 0);
+      const total = delta > 0 ? this.addStoredMonthBytes(month, delta) : this.getStoredMonthBytes(month);
+      return Response.json({ month, bytes: total });
+    }
+
     if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
       return new Response('Expected WebSocket upgrade', { status: 426 });
     }
@@ -306,7 +563,6 @@ export class RoomCoordinator extends DurableObject<Env> {
       return new Response('Unauthorized', { status: 401 });
     }
 
-    // Close any older stale socket for this same user in this room
     for (const existingWs of this.ctx.getWebSockets()) {
       const att = existingWs.deserializeAttachment() as RoomPeerState | null;
       if (att?.uid === uid) {
@@ -322,6 +578,7 @@ export class RoomCoordinator extends DurableObject<Env> {
     const [client, server] = Object.values(pair);
 
     this.ctx.acceptWebSocket(server, [uid]);
+    const now = Date.now();
     const initialAttachment: RoomPeerState = {
       uid,
       displayName: displayName.slice(0, 50),
@@ -331,11 +588,12 @@ export class RoomCoordinator extends DurableObject<Env> {
       muted: false,
       deafened: false,
       screenShare: null,
-      updatedAt: Date.now(),
+      watchingUid: null,
+      lastMeteredAt: now,
+      updatedAt: now,
     };
     server.serializeAttachment(initialAttachment);
 
-    // Send the current room state immediately to the newly connected socket
     server.send(
       JSON.stringify({
         type: 'room-state',
@@ -359,6 +617,7 @@ export class RoomCoordinator extends DurableObject<Env> {
     }
 
     if (parsed.type === 'ping') {
+      this.meterSocketEgress(ws);
       try {
         ws.send(JSON.stringify({ type: 'pong' }));
       } catch {
@@ -368,6 +627,7 @@ export class RoomCoordinator extends DurableObject<Env> {
     }
 
     if (parsed.type === 'sync') {
+      this.meterSocketEgress(ws);
       const prev = ws.deserializeAttachment() as RoomPeerState | null;
       if (!prev?.uid) return;
 
@@ -388,6 +648,7 @@ export class RoomCoordinator extends DurableObject<Env> {
         };
       }
 
+      const now = Date.now();
       const next: RoomPeerState = {
         uid: prev.uid,
         displayName:
@@ -395,13 +656,9 @@ export class RoomCoordinator extends DurableObject<Env> {
             ? parsed.displayName.trim().slice(0, 50)
             : prev.displayName,
         photoURL:
-          typeof parsed.photoURL === 'string'
-            ? parsed.photoURL.slice(0, 500)
-            : prev.photoURL,
+          typeof parsed.photoURL === 'string' ? parsed.photoURL.slice(0, 500) : prev.photoURL,
         sessionId:
-          typeof parsed.sessionId === 'string'
-            ? parsed.sessionId.slice(0, 128)
-            : prev.sessionId,
+          typeof parsed.sessionId === 'string' ? parsed.sessionId.slice(0, 128) : prev.sessionId,
         audioTrackName:
           typeof parsed.audioTrackName === 'string'
             ? parsed.audioTrackName.slice(0, 128)
@@ -409,7 +666,14 @@ export class RoomCoordinator extends DurableObject<Env> {
         muted: typeof parsed.muted === 'boolean' ? parsed.muted : prev.muted,
         deafened: typeof parsed.deafened === 'boolean' ? parsed.deafened : prev.deafened,
         screenShare: cleanScreen,
-        updatedAt: Date.now(),
+        watchingUid:
+          parsed.watchingUid === null
+            ? null
+            : typeof parsed.watchingUid === 'string'
+              ? parsed.watchingUid.slice(0, 128)
+              : prev.watchingUid ?? null,
+        lastMeteredAt: now,
+        updatedAt: now,
       };
 
       ws.serializeAttachment(next);
@@ -418,6 +682,7 @@ export class RoomCoordinator extends DurableObject<Env> {
   }
 
   async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
+    this.meterSocketEgress(ws);
     try {
       ws.close(code, reason);
     } catch {
@@ -427,6 +692,7 @@ export class RoomCoordinator extends DurableObject<Env> {
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
+    this.meterSocketEgress(ws);
     try {
       ws.close(1011, 'Socket error');
     } catch {
@@ -437,7 +703,7 @@ export class RoomCoordinator extends DurableObject<Env> {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: buildCorsHeaders(request) });
     }
@@ -446,11 +712,13 @@ export default {
     const { pathname } = url;
 
     if (request.method === 'GET' && pathname === '/health') {
+      const budget = await getMonthlyBudgetStatus(env);
       return jsonResponse(request, {
         ok: true,
         service: 'murmur-realtime',
         sfuConfigured: Boolean(env.SFU_APP_ID && env.SFU_APP_SECRET),
         turnConfigured: Boolean(env.TURN_KEY_ID && env.TURN_KEY_API_TOKEN),
+        budget,
       });
     }
 
@@ -459,8 +727,24 @@ export default {
       return jsonResponse(request, { error: 'Unauthorized' }, 401);
     }
 
-    // 1. Short-lived Cloudflare TURN + STUN ICE credentials
+    if (request.method === 'GET' && pathname === '/api/budget') {
+      const budget = await getMonthlyBudgetStatus(env, true);
+      return jsonResponse(request, budget, 200);
+    }
+
+    // Enforce monthly spending cap ($5/mo default -> hard stop at 1,080 GB, video pause at 1,050 GB)
+    const budget = await getMonthlyBudgetStatus(env);
+
     if (request.method === 'POST' && pathname === '/api/ice-servers') {
+      if (budget.status === 'capped') {
+        return jsonResponse(
+          request,
+          {
+            error: `Monthly Cloudflare Realtime budget cap ($${budget.budgetDollars}/mo) reached (${budget.usedGb} GB / ${budget.hardCapGb} GB). Resets on the 1st of next month.`,
+          },
+          402,
+        );
+      }
       const cfRes = await generateTurnIceServers(env, user.uid);
       if (!cfRes.ok) {
         console.error(JSON.stringify({ event: 'turn_error', status: cfRes.status, uid: user.uid }));
@@ -470,11 +754,10 @@ export default {
       return jsonResponse(request, data, 200);
     }
 
-    // 2. Room coordinator WebSocket (Durable Object keyed by groupId)
     const wsMatch = pathname.match(/^\/api\/rooms\/([^/]+)\/ws$/);
     if (request.method === 'GET' && wsMatch) {
       const groupId = decodeURIComponent(wsMatch[1]);
-      if (!isValidSafeId(groupId)) {
+      if (!isValidSafeId(groupId) || groupId === BUDGET_DO_NAME) {
         return jsonResponse(request, { error: 'Invalid groupId' }, 400);
       }
       const stub = env.ROOMS.getByName(groupId);
@@ -488,8 +771,16 @@ export default {
       return stub.fetch(forwardedRequest);
     }
 
-    // 3. Cloudflare Realtime SFU session & track proxy endpoints
     if (request.method === 'POST' && pathname === '/api/sfu/sessions/new') {
+      if (budget.status === 'capped') {
+        return jsonResponse(
+          request,
+          {
+            error: `Monthly Cloudflare Realtime budget cap ($${budget.budgetDollars}/mo) reached (${budget.usedGb} GB / ${budget.hardCapGb} GB). Resets on the 1st of next month.`,
+          },
+          402,
+        );
+      }
       const cfRes = await proxySfu(env, 'POST', '/sessions/new');
       const payload = await cfRes.text();
       return new Response(payload, {
@@ -508,6 +799,48 @@ export default {
         return jsonResponse(request, { error: 'Invalid sessionId' }, 400);
       }
       const bodyText = await request.text();
+
+      let isScreenVideoRequest = false;
+      try {
+        const parsed = JSON.parse(bodyText) as {
+          tracks?: Array<{ location?: string; trackName?: string }>;
+        };
+        const tracks = parsed.tracks || [];
+        isScreenVideoRequest = tracks.some(
+          (t) => typeof t.trackName === 'string' && t.trackName.startsWith('screen-v-'),
+        );
+        // Conservative upfront charge for pulling a remote video stream (15 min floor = ~0.5 GB)
+        // when metering without exact GraphQL token so short bursts are still counted accurately
+        if (
+          isScreenVideoRequest &&
+          tracks.some((t) => t.location === 'remote') &&
+          !env.CF_ANALYTICS_TOKEN
+        ) {
+          ctx.waitUntil(recordEstimatedEgressBytes(env, 150_000_000));
+        }
+      } catch {
+        // Ignore parse failures; SFU validates payload
+      }
+
+      if (budget.status === 'capped') {
+        return jsonResponse(
+          request,
+          {
+            error: `Monthly Cloudflare Realtime budget cap ($${budget.budgetDollars}/mo) reached. Resets on the 1st of next month.`,
+          },
+          402,
+        );
+      }
+      if (budget.status === 'video-capped' && isScreenVideoRequest) {
+        return jsonResponse(
+          request,
+          {
+            error: `Screen sharing paused near the $${budget.budgetDollars}/mo cap (${budget.usedGb} GB used). Voice chat remains available until next month.`,
+          },
+          402,
+        );
+      }
+
       const cfRes = await proxySfu(
         env,
         'POST',
