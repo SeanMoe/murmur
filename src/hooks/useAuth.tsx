@@ -63,6 +63,16 @@ function formatFirebaseAuthError(error: unknown): string | null {
         : 'tauri.localhost';
     return `This origin (${host}) is not authorized in Firebase Auth. Add "${host}" in Firebase Console → Authentication → Settings → Authorized domains.`;
   }
+  if (code === 'auth/unauthorized-continue-uri' || code === 'auth/invalid-continue-uri') {
+    const workerHost = new URL(REALTIME_WORKER_URL).hostname;
+    return `The sign-in callback domain (${workerHost}) is not authorized in Firebase Auth. Add "${workerHost}" in Firebase Console → Authentication → Settings → Authorized domains.`;
+  }
+  if (code === 'auth/quota-exceeded') {
+    return 'Firebase daily email link quota reached (free Spark plan allows 5 email sign-in links per day).';
+  }
+  if (code === 'auth/network-request-failed') {
+    return 'Network error contacting Firebase Auth. Check your connection and try again.';
+  }
   if (code === 'auth/operation-not-allowed') {
     return 'Passwordless email sign-in is not enabled yet. Enable "Email/Password" → "Email link (passwordless sign-in)" in Firebase Console → Authentication → Sign-in method.';
   }
@@ -75,7 +85,10 @@ function formatFirebaseAuthError(error: unknown): string | null {
   if (code === 'auth/too-many-requests') {
     return 'Too many sign-in attempts. Wait a moment and try again.';
   }
-  return 'Sign-in did not complete. Please try again.';
+  console.error('Firebase Auth error:', error);
+  return code
+    ? `Sign-in did not complete (${code}). Please try again.`
+    : 'Sign-in did not complete. Please try again.';
 }
 
 export function FirebaseProvider({ children }: { children: ReactNode }) {

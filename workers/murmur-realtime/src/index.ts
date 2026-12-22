@@ -3,6 +3,7 @@ import { DurableObject } from 'cloudflare:workers';
 export interface Env {
   ROOMS: DurableObjectNamespace<RoomCoordinator>;
   FIREBASE_PROJECT_ID: string;
+  FIRESTORE_DATABASE_ID?: string;
   CF_ACCOUNT_ID?: string;
   CF_ANALYTICS_TOKEN?: string;
   MONTHLY_BUDGET_DOLLARS?: string;
@@ -16,6 +17,7 @@ interface VerifiedFirebaseUser {
   uid: string;
   email: string;
   name: string;
+  rawToken: string;
 }
 
 export interface ScreenShareMeta {
@@ -82,7 +84,20 @@ const PRICE_PER_GB_DOLLARS = 0.05;
 const BYTES_PER_GB = 1_000_000_000;
 const BUDGET_DO_NAME = '__monthly_budget__';
 const AUTH_HANDOFF_DO_NAME = '__auth_handoff__';
+const SFU_SESSIONS_DO_NAME = '__sfu_sessions__';
 const HANDOFF_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const SFU_SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const DEFAULT_FIRESTORE_DB_ID = 'ai-studio-efe3809b-b143-4923-91c3-b9217a202067';
+
+const ALLOWED_CORS_ORIGINS = new Set([
+  'http://tauri.localhost',
+  'https://tauri.localhost',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+  'https://murmur-realtime.murmur-rtc-sean.workers.dev',
+  'https://gen-lang-client-0078761747.web.app',
+  'https://gen-lang-client-0078761747.firebaseapp.com',
+]);
 
 // Isolate-scoped caches
 let cachedJwks: { keys: JsonWebKey[]; expiresAt: number } | null = null;
@@ -110,9 +125,10 @@ function getBudgetThresholds(env: Env): {
 }
 
 function buildCorsHeaders(request: Request): Record<string, string> {
-  const origin = request.headers.get('Origin') || '*';
+  const origin = request.headers.get('Origin') || '';
+  const allowOrigin = ALLOWED_CORS_ORIGINS.has(origin) ? origin : 'http://tauri.localhost';
   return {
-    'Access-Control-Allow-Origin': origin,
+    'Access-Control-Allow-Origin': allowOrigin,
     'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
     'Access-Control-Allow-Headers': 'Authorization, Content-Type',
     'Access-Control-Max-Age': '86400',
@@ -228,6 +244,7 @@ async function verifyFirebaseIdToken(
       uid: payload.sub,
       email: typeof payload.email === 'string' ? payload.email : '',
       name: typeof payload.name === 'string' ? payload.name : '',
+      rawToken: token,
     };
   } catch {
     return null;
@@ -256,6 +273,60 @@ function isValidSafeId(value: string): boolean {
 
 function isValidHandshakeId(value: string): boolean {
   return /^[a-zA-Z0-9_-]{20,64}$/.test(value);
+}
+
+/**
+ * Verifies with Firestore (using the caller's own verified Firebase ID token)
+ * that `uid` is genuinely a member of `groups/{groupId}/members/{uid}`.
+ */
+async function verifyFirestoreGroupMembership(
+  env: Env,
+  groupId: string,
+  user: VerifiedFirebaseUser,
+): Promise<boolean> {
+  const databaseId = env.FIRESTORE_DATABASE_ID || DEFAULT_FIRESTORE_DB_ID;
+  const docUrl =
+    `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(env.FIREBASE_PROJECT_ID)}` +
+    `/databases/${encodeURIComponent(databaseId)}` +
+    `/documents/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(user.uid)}`;
+  try {
+    const res = await fetch(docUrl, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${user.rawToken}`,
+      },
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function registerSfuSessionOwner(
+  env: Env,
+  sessionId: string,
+  ownerUid: string,
+): Promise<void> {
+  const stub = env.ROOMS.getByName(SFU_SESSIONS_DO_NAME);
+  await stub.fetch('https://internal/sfu-session/register', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId, ownerUid }),
+  });
+}
+
+async function verifySfuSessionOwner(
+  env: Env,
+  sessionId: string,
+  uid: string,
+): Promise<boolean> {
+  const stub = env.ROOMS.getByName(SFU_SESSIONS_DO_NAME);
+  const res = await stub.fetch(
+    `https://internal/sfu-session/verify?sessionId=${encodeURIComponent(sessionId)}&uid=${encodeURIComponent(uid)}`,
+  );
+  if (!res.ok) return false;
+  const data = (await res.json().catch(() => ({}))) as { owned?: boolean };
+  return data.owned === true;
 }
 
 function renderAuthCallbackHtml(): string {
@@ -606,6 +677,13 @@ export class RoomCoordinator extends DurableObject<Env> {
           expires_at INTEGER NOT NULL
         )
       `);
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS sfu_sessions (
+          session_id TEXT PRIMARY KEY,
+          owner_uid TEXT NOT NULL,
+          expires_at INTEGER NOT NULL
+        )
+      `);
     });
   }
 
@@ -745,6 +823,44 @@ export class RoomCoordinator extends DurableObject<Env> {
       this.ctx.storage.sql.exec('DELETE FROM auth_handoffs WHERE id = ? OR expires_at <= ?', id, now);
       if (rows[0].expires_at <= now) return Response.json({ ready: false });
       return Response.json({ ready: true, link: rows[0].link });
+    }
+
+    // Internal SFU session ownership registry (invoked on __sfu_sessions__ DO)
+    if (url.pathname === '/sfu-session/register' && request.method === 'POST') {
+      const now = Date.now();
+      this.ctx.storage.sql.exec('DELETE FROM sfu_sessions WHERE expires_at <= ?', now);
+      const body = (await request.json().catch(() => ({}))) as {
+        sessionId?: string;
+        ownerUid?: string;
+      };
+      if (!body.sessionId || !body.ownerUid) {
+        return Response.json({ error: 'Invalid session registration' }, { status: 400 });
+      }
+      this.ctx.storage.sql.exec(
+        `INSERT INTO sfu_sessions (session_id, owner_uid, expires_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(session_id) DO UPDATE SET owner_uid = excluded.owner_uid, expires_at = excluded.expires_at`,
+        body.sessionId,
+        body.ownerUid,
+        now + SFU_SESSION_TTL_MS,
+      );
+      return Response.json({ ok: true });
+    }
+    if (url.pathname === '/sfu-session/verify' && request.method === 'GET') {
+      const now = Date.now();
+      const sessionId = url.searchParams.get('sessionId') || '';
+      const uid = url.searchParams.get('uid') || '';
+      if (!sessionId || !uid) return Response.json({ owned: false });
+      const rows = this.ctx.storage.sql
+        .exec<{ owner_uid: string; expires_at: number }>(
+          'SELECT owner_uid, expires_at FROM sfu_sessions WHERE session_id = ?',
+          sessionId,
+        )
+        .toArray();
+      if (rows.length === 0 || rows[0].expires_at <= now) {
+        return Response.json({ owned: false });
+      }
+      return Response.json({ owned: rows[0].owner_uid === uid });
     }
 
     if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
@@ -906,13 +1022,9 @@ export default {
     const { pathname } = url;
 
     if (request.method === 'GET' && pathname === '/health') {
-      const budget = await getMonthlyBudgetStatus(env);
       return jsonResponse(request, {
         ok: true,
         service: 'murmur-realtime',
-        sfuConfigured: Boolean(env.SFU_APP_ID && env.SFU_APP_SECRET),
-        turnConfigured: Boolean(env.TURN_KEY_ID && env.TURN_KEY_API_TOKEN),
-        budget,
       });
     }
 
@@ -1012,8 +1124,17 @@ export default {
     const wsMatch = pathname.match(/^\/api\/rooms\/([^/]+)\/ws$/);
     if (request.method === 'GET' && wsMatch) {
       const groupId = decodeURIComponent(wsMatch[1]);
-      if (!isValidSafeId(groupId) || groupId === BUDGET_DO_NAME || groupId === AUTH_HANDOFF_DO_NAME) {
+      if (
+        !isValidSafeId(groupId) ||
+        groupId === BUDGET_DO_NAME ||
+        groupId === AUTH_HANDOFF_DO_NAME ||
+        groupId === SFU_SESSIONS_DO_NAME
+      ) {
         return jsonResponse(request, { error: 'Invalid groupId' }, 400);
+      }
+      const isMember = await verifyFirestoreGroupMembership(env, groupId, user);
+      if (!isMember) {
+        return jsonResponse(request, { error: 'Not a member of this group' }, 403);
       }
       const stub = env.ROOMS.getByName(groupId);
       const forwardedHeaders = new Headers(request.headers);
@@ -1038,6 +1159,16 @@ export default {
       }
       const cfRes = await proxySfu(env, 'POST', '/sessions/new');
       const payload = await cfRes.text();
+      if (cfRes.ok) {
+        try {
+          const parsed = JSON.parse(payload) as { sessionId?: string };
+          if (parsed.sessionId) {
+            await registerSfuSessionOwner(env, parsed.sessionId, user.uid);
+          }
+        } catch {
+          // Ignore JSON parse errors
+        }
+      }
       return new Response(payload, {
         status: cfRes.status,
         headers: {
@@ -1052,6 +1183,10 @@ export default {
       const sessionId = decodeURIComponent(tracksNewMatch[1]);
       if (!isValidSafeId(sessionId)) {
         return jsonResponse(request, { error: 'Invalid sessionId' }, 400);
+      }
+      const ownsSession = await verifySfuSessionOwner(env, sessionId, user.uid);
+      if (!ownsSession) {
+        return jsonResponse(request, { error: 'Forbidden session' }, 403);
       }
       const bodyText = await request.text();
 
@@ -1118,6 +1253,10 @@ export default {
       if (!isValidSafeId(sessionId)) {
         return jsonResponse(request, { error: 'Invalid sessionId' }, 400);
       }
+      const ownsSession = await verifySfuSessionOwner(env, sessionId, user.uid);
+      if (!ownsSession) {
+        return jsonResponse(request, { error: 'Forbidden session' }, 403);
+      }
       const bodyText = await request.text();
       const cfRes = await proxySfu(
         env,
@@ -1140,6 +1279,10 @@ export default {
       const sessionId = decodeURIComponent(tracksCloseMatch[1]);
       if (!isValidSafeId(sessionId)) {
         return jsonResponse(request, { error: 'Invalid sessionId' }, 400);
+      }
+      const ownsSession = await verifySfuSessionOwner(env, sessionId, user.uid);
+      if (!ownsSession) {
+        return jsonResponse(request, { error: 'Forbidden session' }, 403);
       }
       const bodyText = await request.text();
       const cfRes = await proxySfu(

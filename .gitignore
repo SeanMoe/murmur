@@ -12,6 +12,9 @@ Thumbs.db
 # Environment & credentials (never commit secrets)
 .env*
 !.env.example
+.dev.vars
+*.key
+*.pem
 *-firebase-adminsdk-*.json
 service-account*.json
 
