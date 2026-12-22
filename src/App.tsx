@@ -695,6 +695,18 @@ function HearthWorkspace() {
           voicePttKey={voiceSettings.pttKey}
           voicePttActive={voice.pttActive}
           voiceError={voice.voiceError}
+          voiceOutputDeviceId={voiceSettings.outputDeviceId}
+          voiceUsingTurnRelay={voice.usingTurnRelay}
+          screenSharing={voice.screenSharing}
+          startingScreenShare={voice.startingScreenShare}
+          localScreenStream={voice.localScreenStream}
+          localStreamStats={voice.localStreamStats}
+          localStreamMeta={voice.localStreamMeta}
+          availableStreams={voice.availableStreams}
+          watchingUid={voice.watchingUid}
+          watchedStream={voice.watchedStream}
+          streamVolume={voice.streamVolume}
+          streamMuted={voice.streamMuted}
           detailsOpen={detailsOpen}
           pendingRenameGroupId={pendingRenameGroupId}
           onClearPendingRename={handleClearPendingRename}
@@ -726,6 +738,12 @@ function HearthWorkspace() {
           onToggleMute={voice.toggleMute}
           onToggleDeafen={voice.toggleDeafen}
           onClearVoiceError={voice.clearVoiceError}
+          onStartScreenShare={voice.startScreenShare}
+          onStopScreenShare={voice.stopScreenShare}
+          onWatchStream={voice.watchStream}
+          onStopWatchingStream={voice.stopWatchingStream}
+          onSetStreamVolume={voice.setStreamVolume}
+          onSetStreamMuted={voice.setStreamMuted}
         />
       )}
 

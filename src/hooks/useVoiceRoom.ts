@@ -8,19 +8,38 @@ import {
   serverTimestamp,
   setDoc,
   updateDoc,
-  where,
 } from 'firebase/firestore';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  createSafeId,
   SCHEMA_LIMITS,
   VOICE_HEARTBEAT_INTERVAL_MS,
   VOICE_PEER_STALE_MS,
 } from '../lib/constants';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import {
+  buildRoomWebSocketUrl,
+  createSfuSession,
+  fetchTurnIceServers,
+  getFreshFirebaseToken,
+  sfuRenegotiate,
+  sfuTracksClose,
+  sfuTracksNew,
+  type RoomPeerState,
+  type ScreenShareMeta,
+  type SfuTrackSpec,
+} from '../lib/realtimeClient';
 import { isTauriDesktop, listenNativePttState, setNativePttBinding } from '../lib/tauri';
+import {
+  applyCodecPreferences,
+  configureGameVideoSender,
+  inspectOutboundVideoStats,
+  STREAM_QUALITY_PRESETS,
+  tuneSdpForGameStreaming,
+  type LiveStreamStats,
+  type ScreenShareOptions,
+} from '../lib/videoEncoder';
 import { playVoiceTone } from '../lib/voiceTones';
-import type { UserProfile, VoicePeerRecord, VoiceSignalRecord } from '../types/hearth';
+import type { UserProfile, VoicePeerRecord } from '../types/hearth';
 import {
   eventMatchesPttMods,
   isMouseTrigger,
@@ -55,19 +74,32 @@ function loadActiveVoiceGroup(uid: string): string | null {
   }
 }
 
-const ICE_SERVERS: RTCConfiguration = {
-  iceServers: [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-  ],
-};
+export interface RemoteScreenStream {
+  uid: string;
+  displayName: string;
+  photoURL: string;
+  sessionId: string;
+  videoTrackName: string;
+  audioTrackName?: string;
+  width: number;
+  height: number;
+  fps: number;
+  codec: string;
+  hwAccelerated: boolean;
+}
 
-interface PeerConnectionEntry {
-  pc: RTCPeerConnection;
+interface RemoteVoiceSub {
+  uid: string;
+  key: string;
+  mid: string;
   audioEl: HTMLAudioElement;
-  pendingIce: RTCIceCandidateInit[];
-  makingOffer: boolean;
-  remoteAnalyserCleanup?: () => void;
+  analyserCleanup?: () => void;
+}
+
+interface MidTrackBinding {
+  kind: 'voice' | 'screen-video' | 'screen-audio';
+  uid: string;
+  key: string;
 }
 
 export interface UseVoiceRoomResult {
@@ -82,7 +114,27 @@ export interface UseVoiceRoomResult {
   liveMicLevel: number;
   pttActive: boolean;
   voiceError: string | null;
-  peerStates: Record<string, RTCPeerConnectionState>;
+  connectionState: RTCPeerConnectionState | 'idle';
+  usingTurnRelay: boolean;
+  // Screen sharing (publisher)
+  screenSharing: boolean;
+  startingScreenShare: boolean;
+  localScreenStream: MediaStream | null;
+  localStreamStats: LiveStreamStats | null;
+  localStreamMeta: ScreenShareMeta | null;
+  startScreenShare: (options: ScreenShareOptions) => Promise<void>;
+  stopScreenShare: () => Promise<void>;
+  // Screen sharing (viewer)
+  availableStreams: RemoteScreenStream[];
+  watchingUid: string | null;
+  watchedStream: MediaStream | null;
+  streamVolume: number;
+  streamMuted: boolean;
+  setStreamVolume: (vol: number) => void;
+  setStreamMuted: (muted: boolean) => void;
+  watchStream: (streamerUid: string) => Promise<void>;
+  stopWatchingStream: () => Promise<void>;
+  // Voice controls
   joinVoice: (groupId: string, groupName: string) => Promise<void>;
   leaveVoice: () => Promise<void>;
   toggleMute: () => Promise<void>;
@@ -158,24 +210,24 @@ function attachRemoteSpeakingAnalyser(
   };
 }
 
-async function applySenderBitrate(pc: RTCPeerConnection, bitrateKbps: number): Promise<void> {
-  const senders = pc.getSenders();
-  for (const sender of senders) {
-    if (sender.track?.kind !== 'audio') continue;
-    try {
-      const params = sender.getParameters();
-      if (!params.encodings || params.encodings.length === 0) {
-        params.encodings = [{}];
-      }
-      params.encodings[0].maxBitrate = bitrateKbps * 1000;
-      await sender.setParameters(params);
-    } catch {
-      // Browser may ignore bitrate tuning until negotiation settles
+async function applyVoiceAudioBitrate(
+  sender: RTCRtpSender | null,
+  bitrateKbps: number,
+): Promise<void> {
+  if (!sender || sender.track?.kind !== 'audio') return;
+  try {
+    const params = sender.getParameters();
+    if (!params.encodings || params.encodings.length === 0) {
+      params.encodings = [{}];
     }
+    params.encodings[0].maxBitrate = bitrateKbps * 1000;
+    await sender.setParameters(params);
+  } catch {
+    // Ignore until negotiation completes
   }
 }
 
-async function applyOutputDevice(el: HTMLAudioElement, deviceId: string): Promise<void> {
+async function applyOutputDevice(el: HTMLMediaElement, deviceId: string): Promise<void> {
   const sinkEl = el as unknown as { setSinkId?: (id: string) => Promise<void> };
   if (typeof sinkEl.setSinkId !== 'function') return;
   try {
@@ -194,6 +246,25 @@ function getMicConstraints(settings: VoiceSettings): MediaTrackConstraints {
   };
 }
 
+async function waitForIceGathering(pc: RTCPeerConnection, timeoutMs = 1100): Promise<void> {
+  if (pc.iceGatheringState === 'complete') return;
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      pc.removeEventListener('icegatheringstatechange', onStateChange);
+      resolve();
+    };
+    const onStateChange = () => {
+      if (pc.iceGatheringState === 'complete') finish();
+    };
+    const timer = window.setTimeout(finish, timeoutMs);
+    pc.addEventListener('icegatheringstatechange', onStateChange);
+  });
+}
+
 export function useVoiceRoom(
   profile: UserProfile | null,
   settings: VoiceSettings,
@@ -202,7 +273,6 @@ export function useVoiceRoom(
   const [activeGroupName, setActiveGroupName] = useState('');
   const [peers, setPeers] = useState<VoicePeerRecord[]>([]);
   const [speakingMap, setSpeakingMap] = useState<Record<string, boolean>>({});
-  const [peerStates, setPeerStates] = useState<Record<string, RTCPeerConnectionState>>({});
   const [muted, setMuted] = useState(false);
   const [deafened, setDeafened] = useState(false);
   const [joining, setJoining] = useState(false);
@@ -210,8 +280,56 @@ export function useVoiceRoom(
   const [liveMicLevel, setLiveMicLevel] = useState(0);
   const [pttActive, setPttActive] = useState(false);
   const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [connectionState, setConnectionState] = useState<RTCPeerConnectionState | 'idle'>('idle');
+  const [usingTurnRelay, setUsingTurnRelay] = useState(false);
 
+  // Screen sharing publisher state
+  const [screenSharing, setScreenSharing] = useState(false);
+  const [startingScreenShare, setStartingScreenShare] = useState(false);
+  const [localScreenStream, setLocalScreenStream] = useState<MediaStream | null>(null);
+  const [localStreamStats, setLocalStreamStats] = useState<LiveStreamStats | null>(null);
+  const [localStreamMeta, setLocalStreamMeta] = useState<ScreenShareMeta | null>(null);
+
+  // Screen sharing viewer state
+  const [availableStreams, setAvailableStreams] = useState<RemoteScreenStream[]>([]);
+  const [watchingUid, setWatchingUid] = useState<string | null>(null);
+  const [watchedStream, setWatchedStream] = useState<MediaStream | null>(null);
+  const [streamVolume, setStreamVolume] = useState(80);
+  const [streamMuted, setStreamMuted] = useState(false);
+
+  // Core voice & SFU refs
   const activeGroupRef = useRef<string | null>(null);
+  const sfuSessionIdRef = useRef<string | null>(null);
+  const sfuPcRef = useRef<RTCPeerConnection | null>(null);
+  const sfuQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const voiceAudioTrackNameRef = useRef<string>('');
+  const voiceSenderRef = useRef<RTCRtpSender | null>(null);
+
+  // WebSocket RoomCoordinator refs
+  const roomWsRef = useRef<WebSocket | null>(null);
+  const roomWsPingRef = useRef<number | null>(null);
+  const roomWsReconnectRef = useRef<number | null>(null);
+  const roomPeersRef = useRef<RoomPeerState[]>([]);
+
+  // Remote voice & screen subscription refs
+  const midMapRef = useRef<Map<string, MidTrackBinding>>(new Map());
+  const remoteVoiceSubsRef = useRef<Map<string, RemoteVoiceSub>>(new Map());
+  const pendingVoiceKeysRef = useRef<Set<string>>(new Set());
+
+  // Local screen share refs
+  const localScreenStreamRef = useRef<MediaStream | null>(null);
+  const localScreenMetaRef = useRef<ScreenShareMeta | null>(null);
+  const localScreenMidsRef = useRef<string[]>([]);
+  const localVideoSenderRef = useRef<RTCRtpSender | null>(null);
+  const screenStatsTimerRef = useRef<number | null>(null);
+  const screenStatsPrevSampleRef = useRef<{ bytesSent: number; timestamp: number } | null>(null);
+
+  // Remote watched stream refs
+  const watchingUidRef = useRef<string | null>(null);
+  const watchedMidsRef = useRef<string[]>([]);
+  const watchedMediaStreamRef = useRef<MediaStream | null>(null);
+
+  // Local mic Web Audio graph refs
   const rawStreamRef = useRef<MediaStream | null>(null);
   const outgoingStreamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -221,7 +339,7 @@ export function useVoiceRoom(
   const micAnalyserRef = useRef<AnalyserNode | null>(null);
   const micMeterTimerRef = useRef<number | null>(null);
   const micConstraintSigRef = useRef<string>('');
-  const peerConnectionsRef = useRef<Record<string, PeerConnectionEntry>>({});
+
   const joinedAtMsRef = useRef<number | null>(null);
   const mutedRef = useRef(false);
   const deafenedRef = useRef(false);
@@ -232,7 +350,6 @@ export function useVoiceRoom(
   const audioHostRef = useRef<HTMLDivElement | null>(null);
   const profileRef = useRef<UserProfile | null>(profile);
   const settingsRef = useRef<VoiceSettings>(settings);
-  const handledSignalsRef = useRef<Set<string>>(new Set());
   const prevPeerUidsRef = useRef<Set<string>>(new Set());
   const peerSnapshotReadyRef = useRef(false);
 
@@ -240,7 +357,7 @@ export function useVoiceRoom(
     profileRef.current = profile;
   }, [profile]);
 
-  // Clean up any orphaned voice presence left behind by a previous crash, force-close, or update
+  // Clean up any orphaned Firestore voice presence left behind by a previous crash or update
   useEffect(() => {
     const uid = profile?.uid;
     if (!uid) return;
@@ -258,20 +375,50 @@ export function useVoiceRoom(
     mutedRef.current = muted;
   }, [muted]);
 
-  // Apply output mute & volume live to every remote audio element
+  // Serializes all SDP mutations on the single SFU PeerConnection
+  const enqueueSfuOp = useCallback((op: () => Promise<void>): Promise<void> => {
+    const next = sfuQueueRef.current.then(op, op);
+    sfuQueueRef.current = next.catch(() => undefined);
+    return next;
+  }, []);
+
+  // Push our live SFU session + screen share metadata to the Cloudflare RoomCoordinator DO
+  const sendRoomSync = useCallback(() => {
+    const ws = roomWsRef.current;
+    const me = profileRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !me) return;
+    try {
+      ws.send(
+        JSON.stringify({
+          type: 'sync',
+          displayName: me.displayName,
+          photoURL: me.photoURL || '',
+          sessionId: sfuSessionIdRef.current || '',
+          audioTrackName: voiceAudioTrackNameRef.current || '',
+          muted: mutedRef.current,
+          deafened: deafenedRef.current,
+          screenShare: localScreenMetaRef.current,
+        }),
+      );
+    } catch {
+      // Ignore send errors on closing socket
+    }
+  }, []);
+
+  // Apply output mute & volume live to every remote voice audio element
   useEffect(() => {
     deafenedRef.current = deafened;
     const vol = Math.max(0, Math.min(1, settings.outputVolume / 100));
-    Object.values(peerConnectionsRef.current).forEach((entry) => {
-      entry.audioEl.muted = deafened;
-      entry.audioEl.volume = vol;
+    remoteVoiceSubsRef.current.forEach((sub) => {
+      sub.audioEl.muted = deafened;
+      sub.audioEl.volume = vol;
     });
   }, [deafened, settings.outputVolume]);
 
   // Apply output device live when supported
   useEffect(() => {
-    Object.values(peerConnectionsRef.current).forEach((entry) => {
-      void applyOutputDevice(entry.audioEl, settings.outputDeviceId);
+    remoteVoiceSubsRef.current.forEach((sub) => {
+      void applyOutputDevice(sub.audioEl, settings.outputDeviceId);
     });
   }, [settings.outputDeviceId]);
 
@@ -284,11 +431,9 @@ export function useVoiceRoom(
     }
   }, [settings.inputVolume]);
 
-  // Apply Opus target bitrate live across active peer senders
+  // Apply Opus voice target bitrate live
   useEffect(() => {
-    Object.values(peerConnectionsRef.current).forEach((entry) => {
-      void applySenderBitrate(entry.pc, settings.opusBitrateKbps);
-    });
+    void applyVoiceAudioBitrate(voiceSenderRef.current, settings.opusBitrateKbps);
   }, [settings.opusBitrateKbps]);
 
   // Live-switch input device or filtering constraints while connected
@@ -348,8 +493,6 @@ export function useVoiceRoom(
   }, []);
 
   // Push-to-talk key, combo, and mouse-button listeners while connected.
-  // Inside the Tauri desktop wrapper, global OS-level events come from Rust (`ptt-state`)
-  // so PTT works unfocused, minimized, and inside full-screen games.
   useEffect(() => {
     const isDesktop = isTauriDesktop();
 
@@ -455,7 +598,6 @@ export function useVoiceRoom(
         }
       });
 
-      // Prevent focused webview browser navigation (e.g. Mouse 4/5 back/forward) or Space button clicks
       const preventFocusedSpace = (e: KeyboardEvent) => {
         if (!isMouse && trigger === 'Space' && e.code === 'Space' && !isTypingElement(e.target)) {
           if (eventMatchesPttMods(mods, e)) e.preventDefault();
@@ -556,7 +698,7 @@ export function useVoiceRoom(
     };
   }, [activeGroupId, settings.inputMode, settings.pttKey, settings.pttReleaseMs, setSpeakingForUid]);
 
-  // Mount hidden container for remote WebRTC audio elements
+  // Mount hidden container for remote SFU voice audio elements
   useEffect(() => {
     const host = document.createElement('div');
     host.style.display = 'none';
@@ -569,155 +711,341 @@ export function useVoiceRoom(
     };
   }, []);
 
-  const closePeerConnection = useCallback((remoteUid: string) => {
-    const entry = peerConnectionsRef.current[remoteUid];
-    if (!entry) return;
-    entry.remoteAnalyserCleanup?.();
-    entry.pc.onicecandidate = null;
-    entry.pc.ontrack = null;
-    entry.pc.onconnectionstatechange = null;
-    entry.pc.close();
-    entry.audioEl.srcObject = null;
-    entry.audioEl.remove();
-    delete peerConnectionsRef.current[remoteUid];
-    setPeerStates((prev) => {
-      const next = { ...prev };
-      delete next[remoteUid];
-      return next;
-    });
+  const disposeRemoteVoiceSub = useCallback((remoteUid: string, closeOnSfu: boolean) => {
+    const sub = remoteVoiceSubsRef.current.get(remoteUid);
+    if (!sub) return;
+    sub.analyserCleanup?.();
+    sub.audioEl.srcObject = null;
+    sub.audioEl.remove();
+    remoteVoiceSubsRef.current.delete(remoteUid);
+    midMapRef.current.delete(sub.mid);
     setSpeakingMap((prev) => {
+      if (!(remoteUid in prev)) return prev;
       const next = { ...prev };
       delete next[remoteUid];
       return next;
     });
+
+    const sessionId = sfuSessionIdRef.current;
+    if (closeOnSfu && sessionId && sub.mid) {
+      void sfuTracksClose(sessionId, {
+        tracks: [{ mid: sub.mid }],
+        force: true,
+      }).catch(() => undefined);
+    }
   }, []);
 
-  const sendSignal = useCallback(
-    async (
-      groupId: string,
-      toUid: string,
-      signalType: 'offer' | 'answer' | 'ice',
-      fields: {
-        sdpType?: string;
-        sdp?: string;
-        candidate?: string;
-        sdpMid?: string;
-        sdpMLineIndex?: number;
-      },
-    ) => {
-      const me = profileRef.current;
-      if (!me) return;
-      const signalId = createSafeId('sig');
-      try {
-        await setDoc(doc(db, 'groups', groupId, 'voiceSignals', signalId), {
-          id: signalId,
-          groupId,
-          fromUid: me.uid,
-          toUid,
-          signalType,
-          sdpType: (fields.sdpType || '').slice(0, 16),
-          sdp: (fields.sdp || '').slice(0, SCHEMA_LIMITS.SDP_MAX),
-          candidate: (fields.candidate || '').slice(0, SCHEMA_LIMITS.CANDIDATE_MAX),
-          sdpMid: (fields.sdpMid || '').slice(0, 32),
-          sdpMLineIndex:
-            typeof fields.sdpMLineIndex === 'number' &&
-            fields.sdpMLineIndex >= -1 &&
-            fields.sdpMLineIndex <= 16
-              ? fields.sdpMLineIndex
-              : -1,
-          createdAt: serverTimestamp(),
+  const stopWatchingStreamInternal = useCallback((closeOnSfu: boolean) => {
+    const mids = watchedMidsRef.current;
+    watchedMidsRef.current = [];
+    watchingUidRef.current = null;
+    setWatchingUid(null);
+    if (watchedMediaStreamRef.current) {
+      watchedMediaStreamRef.current.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {
+          // Ignore
+        }
+      });
+      watchedMediaStreamRef.current = null;
+    }
+    setWatchedStream(null);
+    for (const mid of mids) {
+      midMapRef.current.delete(mid);
+    }
+
+    const sessionId = sfuSessionIdRef.current;
+    if (closeOnSfu && sessionId && mids.length > 0) {
+      void sfuTracksClose(sessionId, {
+        tracks: mids.map((mid) => ({ mid })),
+        force: true,
+      }).catch(() => undefined);
+    }
+  }, []);
+
+  const stopWatchingStream = useCallback(async () => {
+    stopWatchingStreamInternal(true);
+  }, [stopWatchingStreamInternal]);
+
+  const stopScreenShareInternal = useCallback(
+    (closeOnSfu: boolean) => {
+      if (screenStatsTimerRef.current) {
+        window.clearInterval(screenStatsTimerRef.current);
+        screenStatsTimerRef.current = null;
+      }
+      screenStatsPrevSampleRef.current = null;
+      localVideoSenderRef.current = null;
+
+      const stream = localScreenStreamRef.current;
+      if (stream) {
+        stream.getTracks().forEach((track) => {
+          track.onended = null;
+          track.stop();
         });
-      } catch (error) {
-        console.warn('Voice signal failed', error);
+        localScreenStreamRef.current = null;
+      }
+
+      const mids = localScreenMidsRef.current;
+      localScreenMidsRef.current = [];
+      localScreenMetaRef.current = null;
+
+      setLocalScreenStream(null);
+      setLocalStreamStats(null);
+      setLocalStreamMeta(null);
+      setScreenSharing(false);
+      setStartingScreenShare(false);
+
+      sendRoomSync();
+
+      const sessionId = sfuSessionIdRef.current;
+      if (closeOnSfu && sessionId && mids.length > 0) {
+        void sfuTracksClose(sessionId, {
+          tracks: mids.map((mid) => ({ mid })),
+          force: true,
+        }).catch(() => undefined);
       }
     },
-    [],
+    [sendRoomSync],
   );
 
-  const ensurePeerConnection = useCallback(
-    (groupId: string, remoteUid: string): PeerConnectionEntry => {
-      const existing = peerConnectionsRef.current[remoteUid];
-      if (existing) return existing;
+  const stopScreenShare = useCallback(async () => {
+    stopScreenShareInternal(true);
+  }, [stopScreenShareInternal]);
 
-      const pc = new RTCPeerConnection(ICE_SERVERS);
-      const audioEl = document.createElement('audio');
-      audioEl.autoplay = true;
-      audioEl.muted = deafenedRef.current;
-      audioEl.volume = Math.max(0, Math.min(1, settingsRef.current.outputVolume / 100));
-      void applyOutputDevice(audioEl, settingsRef.current.outputDeviceId);
-      audioHostRef.current?.appendChild(audioEl);
+  const pullRemoteVoiceTracks = useCallback(
+    (peersToPull: RoomPeerState[]) => {
+      const sessionId = sfuSessionIdRef.current;
+      const pc = sfuPcRef.current;
+      if (!sessionId || !pc || peersToPull.length === 0) return;
 
-      const entry: PeerConnectionEntry = {
-        pc,
-        audioEl,
-        pendingIce: [],
-        makingOffer: false,
-      };
-      peerConnectionsRef.current[remoteUid] = entry;
-
-      const outgoingStream = outgoingStreamRef.current;
-      if (outgoingStream) {
-        outgoingStream.getTracks().forEach((track) => pc.addTrack(track, outgoingStream));
+      const toSubscribe: { peer: RoomPeerState; key: string }[] = [];
+      for (const peer of peersToPull) {
+        if (!peer.sessionId || !peer.audioTrackName) continue;
+        const key = `${peer.sessionId}:${peer.audioTrackName}`;
+        const existing = remoteVoiceSubsRef.current.get(peer.uid);
+        if (existing && existing.key === key) continue;
+        if (pendingVoiceKeysRef.current.has(key)) continue;
+        if (existing) {
+          disposeRemoteVoiceSub(peer.uid, true);
+        }
+        pendingVoiceKeysRef.current.add(key);
+        toSubscribe.push({ peer, key });
       }
 
-      pc.onicecandidate = (event) => {
-        if (!event.candidate || activeGroupRef.current !== groupId) return;
-        void sendSignal(groupId, remoteUid, 'ice', {
-          candidate: event.candidate.candidate,
-          sdpMid: event.candidate.sdpMid || '',
-          sdpMLineIndex: event.candidate.sdpMLineIndex ?? -1,
-        });
-      };
+      if (toSubscribe.length === 0) return;
 
-      pc.ontrack = (event) => {
-        const [stream] = event.streams;
-        if (!stream) return;
-        audioEl.srcObject = stream;
-        void audioEl.play().catch(() => undefined);
-        entry.remoteAnalyserCleanup?.();
-        entry.remoteAnalyserCleanup = attachRemoteSpeakingAnalyser(
-          stream,
-          audioCtxRef,
-          (speaking) => {
-            setSpeakingForUid(remoteUid, speaking && !deafenedRef.current);
-          },
-        );
-      };
+      void enqueueSfuOp(async () => {
+        const liveSessionId = sfuSessionIdRef.current;
+        const livePc = sfuPcRef.current;
+        if (!liveSessionId || !livePc || livePc.signalingState === 'closed') {
+          toSubscribe.forEach(({ key }) => pendingVoiceKeysRef.current.delete(key));
+          return;
+        }
 
-      pc.onconnectionstatechange = () => {
-        setPeerStates((prev) => ({ ...prev, [remoteUid]: pc.connectionState }));
-        if (pc.connectionState === 'connected') {
-          void applySenderBitrate(pc, settingsRef.current.opusBitrateKbps);
-        } else if (pc.connectionState === 'failed') {
-          const me = profileRef.current;
-          if (me && me.uid < remoteUid && !entry.makingOffer && activeGroupRef.current === groupId) {
-            entry.makingOffer = true;
-            void (async () => {
-              try {
-                const offer = await pc.createOffer({ offerToReceiveAudio: true, iceRestart: true });
-                await pc.setLocalDescription(offer);
-                await sendSignal(groupId, remoteUid, 'offer', {
-                  sdpType: offer.type,
-                  sdp: offer.sdp || '',
-                });
-              } catch (error) {
-                console.warn('Could not restart WebRTC ICE connection', error);
-              } finally {
-                entry.makingOffer = false;
-              }
-            })();
+        try {
+          const tracksPayload: SfuTrackSpec[] = toSubscribe.map(({ peer }) => ({
+            location: 'remote',
+            sessionId: peer.sessionId,
+            trackName: peer.audioTrackName,
+          }));
+
+          const res = await sfuTracksNew(liveSessionId, { tracks: tracksPayload });
+          const returnedTracks = res.tracks || [];
+
+          // Map each assigned mid BEFORE applying the remote offer so ontrack resolves synchronously
+          returnedTracks.forEach((tr, idx) => {
+            const target = toSubscribe[idx];
+            if (!target || !tr.mid || tr.errorCode) return;
+            midMapRef.current.set(tr.mid, {
+              kind: 'voice',
+              uid: target.peer.uid,
+              key: target.key,
+            });
+          });
+
+          if (res.requiresImmediateRenegotiation && res.sessionDescription) {
+            await livePc.setRemoteDescription(res.sessionDescription);
+            const answer = await livePc.createAnswer();
+            await livePc.setLocalDescription(answer);
+            await waitForIceGathering(livePc, 900);
+            if (livePc.localDescription) {
+              await sfuRenegotiate(liveSessionId, {
+                type: livePc.localDescription.type,
+                sdp: livePc.localDescription.sdp,
+              });
+            }
           }
+        } catch (error) {
+          console.warn('Could not pull remote SFU voice tracks', error);
+        } finally {
+          toSubscribe.forEach(({ key }) => pendingVoiceKeysRef.current.delete(key));
+        }
+      });
+    },
+    [disposeRemoteVoiceSub, enqueueSfuOp],
+  );
+
+  const handleRoomStateUpdate = useCallback(
+    (incomingPeers: RoomPeerState[]) => {
+      const me = profileRef.current;
+      if (!me) return;
+      roomPeersRef.current = incomingPeers;
+
+      const remotePeers = incomingPeers.filter((p) => p.uid !== me.uid);
+      const remoteUidSet = new Set(remotePeers.map((p) => p.uid));
+
+      // Remove voice subscriptions for peers that left
+      Array.from(remoteVoiceSubsRef.current.keys()).forEach((uid) => {
+        if (!remoteUidSet.has(uid)) {
+          disposeRemoteVoiceSub(uid, true);
+        }
+      });
+
+      // Pull any newly published voice audio tracks
+      pullRemoteVoiceTracks(remotePeers.filter((p) => p.sessionId && p.audioTrackName));
+
+      // Update available remote screen streams
+      const streams: RemoteScreenStream[] = [];
+      for (const p of remotePeers) {
+        if (p.sessionId && p.screenShare?.videoTrackName) {
+          streams.push({
+            uid: p.uid,
+            displayName: p.displayName,
+            photoURL: p.photoURL,
+            sessionId: p.sessionId,
+            videoTrackName: p.screenShare.videoTrackName,
+            audioTrackName: p.screenShare.audioTrackName,
+            width: p.screenShare.width,
+            height: p.screenShare.height,
+            fps: p.screenShare.fps,
+            codec: p.screenShare.codec,
+            hwAccelerated: p.screenShare.hwAccelerated,
+          });
+        }
+      }
+      setAvailableStreams(streams);
+
+      // If the streamer we were watching stopped sharing or left, cleanly stop watching
+      if (watchingUidRef.current) {
+        const stillLive = streams.some((s) => s.uid === watchingUidRef.current);
+        if (!stillLive) {
+          stopWatchingStreamInternal(true);
+        }
+      }
+    },
+    [disposeRemoteVoiceSub, pullRemoteVoiceTracks, stopWatchingStreamInternal],
+  );
+
+  const closeRoomWebSocket = useCallback(() => {
+    if (roomWsPingRef.current) {
+      window.clearInterval(roomWsPingRef.current);
+      roomWsPingRef.current = null;
+    }
+    if (roomWsReconnectRef.current) {
+      window.clearTimeout(roomWsReconnectRef.current);
+      roomWsReconnectRef.current = null;
+    }
+    if (roomWsRef.current) {
+      try {
+        roomWsRef.current.onopen = null;
+        roomWsRef.current.onmessage = null;
+        roomWsRef.current.onclose = null;
+        roomWsRef.current.onerror = null;
+        roomWsRef.current.close(1000, 'Left voice room');
+      } catch {
+        // Ignore
+      }
+      roomWsRef.current = null;
+    }
+    roomPeersRef.current = [];
+  }, []);
+
+  const connectRoomWebSocket = useCallback(
+    async (groupId: string) => {
+      closeRoomWebSocket();
+      let token: string;
+      try {
+        token = await getFreshFirebaseToken();
+      } catch {
+        return;
+      }
+      if (activeGroupRef.current !== groupId) return;
+
+      const ws = new WebSocket(buildRoomWebSocketUrl(groupId, token));
+      roomWsRef.current = ws;
+
+      ws.onopen = () => {
+        if (activeGroupRef.current !== groupId) {
+          ws.close();
+          return;
+        }
+        sendRoomSync();
+        roomWsPingRef.current = window.setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send(JSON.stringify({ type: 'ping' }));
+            } catch {
+              // Ignore
+            }
+          }
+        }, 25_000);
+      };
+
+      ws.onmessage = (event) => {
+        if (typeof event.data !== 'string') return;
+        try {
+          const msg = JSON.parse(event.data) as { type?: string; peers?: RoomPeerState[] };
+          if (msg.type === 'room-state' && Array.isArray(msg.peers)) {
+            handleRoomStateUpdate(msg.peers);
+          }
+        } catch {
+          // Ignore malformed payloads
         }
       };
 
-      setPeerStates((prev) => ({ ...prev, [remoteUid]: pc.connectionState }));
-      return entry;
+      ws.onclose = () => {
+        if (roomWsPingRef.current) {
+          window.clearInterval(roomWsPingRef.current);
+          roomWsPingRef.current = null;
+        }
+        if (activeGroupRef.current === groupId) {
+          roomWsReconnectRef.current = window.setTimeout(() => {
+            if (activeGroupRef.current === groupId) {
+              void connectRoomWebSocket(groupId);
+            }
+          }, 2500);
+        }
+      };
     },
-    [sendSignal, setSpeakingForUid],
+    [closeRoomWebSocket, handleRoomStateUpdate, sendRoomSync],
   );
 
   const cleanupMediaAndConnections = useCallback(() => {
-    Object.keys(peerConnectionsRef.current).forEach((uid) => closePeerConnection(uid));
+    closeRoomWebSocket();
+    stopScreenShareInternal(false);
+    stopWatchingStreamInternal(false);
+
+    Array.from(remoteVoiceSubsRef.current.keys()).forEach((uid) => {
+      disposeRemoteVoiceSub(uid, false);
+    });
+    midMapRef.current.clear();
+    pendingVoiceKeysRef.current.clear();
+
+    if (sfuPcRef.current) {
+      sfuPcRef.current.ontrack = null;
+      sfuPcRef.current.onconnectionstatechange = null;
+      sfuPcRef.current.close();
+      sfuPcRef.current = null;
+    }
+    sfuSessionIdRef.current = null;
+    voiceSenderRef.current = null;
+    voiceAudioTrackNameRef.current = '';
+    sfuQueueRef.current = Promise.resolve();
+    setConnectionState('idle');
+    setUsingTurnRelay(false);
+    setAvailableStreams([]);
+
     if (micMeterTimerRef.current) {
       window.clearInterval(micMeterTimerRef.current);
       micMeterTimerRef.current = null;
@@ -750,10 +1078,14 @@ export function useVoiceRoom(
     pttActiveRef.current = false;
     setPttActive(false);
     setLiveMicLevel(0);
-    handledSignalsRef.current.clear();
     prevPeerUidsRef.current.clear();
     peerSnapshotReadyRef.current = false;
-  }, [closePeerConnection]);
+  }, [
+    closeRoomWebSocket,
+    disposeRemoteVoiceSub,
+    stopScreenShareInternal,
+    stopWatchingStreamInternal,
+  ]);
 
   const leaveVoice = useCallback(async () => {
     const groupId = activeGroupRef.current;
@@ -817,7 +1149,7 @@ export function useVoiceRoom(
         setJoining(false);
         const name = error instanceof Error ? error.name : '';
         if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-          setVoiceError('Microphone permission was denied. Allow mic access in your browser to join voice.');
+          setVoiceError('Microphone permission was denied. Allow mic access to join voice.');
         } else if (name === 'NotFoundError' || name === 'OverconstrainedError') {
           setVoiceError('Selected microphone is unavailable. Check your Voice settings.');
         } else {
@@ -908,12 +1240,138 @@ export function useVoiceRoom(
       setDeafened(false);
       setElapsedSeconds(0);
 
-      const peerRef = doc(db, 'groups', groupId, 'voicePeers', me.uid);
-      const peerPath = `groups/${groupId}/voicePeers/${me.uid}`;
       try {
-        // Delete any stale presence doc left over from a crash or app restart so setDoc
-        // always evaluates Firestore's `allow create` rule instead of failing `allow update`
-        // on an immutable `joinedAt` timestamp.
+        // 1. Fetch Cloudflare TURN + STUN credentials and create SFU session in parallel
+        const [iceServers, { sessionId }] = await Promise.all([
+          fetchTurnIceServers(),
+          createSfuSession(),
+        ]);
+
+        if (activeGroupRef.current !== groupId) {
+          cleanupMediaAndConnections();
+          setJoining(false);
+          return;
+        }
+
+        const pc = new RTCPeerConnection({
+          iceServers,
+          bundlePolicy: 'max-bundle',
+        });
+        sfuPcRef.current = pc;
+        sfuSessionIdRef.current = sessionId;
+        setConnectionState(pc.connectionState);
+
+        pc.onconnectionstatechange = () => {
+          setConnectionState(pc.connectionState);
+          if (pc.connectionState === 'connected') {
+            void applyVoiceAudioBitrate(voiceSenderRef.current, settingsRef.current.opusBitrateKbps);
+            // Detect whether Cloudflare TURN relay was selected on this network
+            void pc
+              .getStats()
+              .then((stats) => {
+                let relay = false;
+                stats.forEach((report) => {
+                  const rec = report as unknown as Record<string, unknown>;
+                  if (rec.type === 'candidate-pair' && rec.state === 'succeeded' && rec.nominated) {
+                    const localCand = stats.get(String(rec.localCandidateId || '')) as unknown as
+                      | Record<string, unknown>
+                      | undefined;
+                    if (localCand?.candidateType === 'relay') {
+                      relay = true;
+                    }
+                  }
+                });
+                setUsingTurnRelay(relay);
+              })
+              .catch(() => undefined);
+          }
+        };
+
+        pc.ontrack = (event) => {
+          const mid = event.transceiver?.mid;
+          if (!mid) return;
+          const binding = midMapRef.current.get(mid);
+          if (!binding) return;
+
+          if (binding.kind === 'voice') {
+            const mediaStream = new MediaStream([event.track]);
+            const audioEl = document.createElement('audio');
+            audioEl.autoplay = true;
+            audioEl.muted = deafenedRef.current;
+            audioEl.volume = Math.max(0, Math.min(1, settingsRef.current.outputVolume / 100));
+            audioEl.srcObject = mediaStream;
+            void applyOutputDevice(audioEl, settingsRef.current.outputDeviceId);
+            audioHostRef.current?.appendChild(audioEl);
+            void audioEl.play().catch(() => undefined);
+
+            const analyserCleanup = attachRemoteSpeakingAnalyser(
+              mediaStream,
+              audioCtxRef,
+              (speaking) => {
+                setSpeakingForUid(binding.uid, speaking && !deafenedRef.current);
+              },
+            );
+
+            remoteVoiceSubsRef.current.set(binding.uid, {
+              uid: binding.uid,
+              key: binding.key,
+              mid,
+              audioEl,
+              analyserCleanup,
+            });
+          } else if (binding.kind === 'screen-video' || binding.kind === 'screen-audio') {
+            if (watchingUidRef.current !== binding.uid) return;
+            const currentStream = watchedMediaStreamRef.current || new MediaStream();
+            currentStream.addTrack(event.track);
+            watchedMediaStreamRef.current = currentStream;
+            // Clone reference so React <video> effect re-attaches when both video + audio arrive
+            setWatchedStream(new MediaStream(currentStream.getTracks()));
+          }
+        };
+
+        // 2. Publish processed microphone audio track to Cloudflare Realtime SFU
+        const outgoingTrack = outgoingStreamRef.current?.getAudioTracks()[0];
+        if (!outgoingTrack) {
+          throw new Error('No microphone audio track available.');
+        }
+
+        const audioTrackName = `voice-${me.uid}-${Date.now().toString(36)}`;
+        voiceAudioTrackNameRef.current = audioTrackName;
+
+        const voiceTransceiver = pc.addTransceiver(outgoingTrack, { direction: 'sendonly' });
+        voiceSenderRef.current = voiceTransceiver.sender;
+
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        await waitForIceGathering(pc, 1100);
+
+        if (!voiceTransceiver.mid || !pc.localDescription) {
+          throw new Error('Could not prepare WebRTC offer for Cloudflare SFU.');
+        }
+
+        const publishRes = await sfuTracksNew(sessionId, {
+          sessionDescription: {
+            type: pc.localDescription.type,
+            sdp: pc.localDescription.sdp,
+          },
+          tracks: [
+            {
+              location: 'local',
+              mid: voiceTransceiver.mid,
+              trackName: audioTrackName,
+            },
+          ],
+        });
+
+        if (!publishRes.sessionDescription) {
+          throw new Error(publishRes.errorDescription || 'Cloudflare SFU did not return an SDP answer.');
+        }
+
+        await pc.setRemoteDescription(publishRes.sessionDescription);
+        void applyVoiceAudioBitrate(voiceTransceiver.sender, currentSettings.opusBitrateKbps);
+
+        // 3. Register lightweight Firestore presence doc (for Sidebar room counts)
+        const peerRef = doc(db, 'groups', groupId, 'voicePeers', me.uid);
         await deleteDoc(peerRef).catch(() => undefined);
         await setDoc(peerRef, {
           uid: me.uid,
@@ -927,15 +1385,23 @@ export function useVoiceRoom(
           heartbeatAt: serverTimestamp(),
         });
         saveActiveVoiceGroup(me.uid, groupId);
+
+        // 4. Connect to Cloudflare Durable Object RoomCoordinator for live SFU track discovery
+        await connectRoomWebSocket(groupId);
       } catch (error) {
+        console.error('Failed to join Cloudflare Realtime SFU voice room', error);
         cleanupMediaAndConnections();
         activeGroupRef.current = null;
         joinedAtMsRef.current = null;
         setActiveGroupId(null);
         setActiveGroupName('');
         setJoining(false);
-        setVoiceError('Could not join voice room. Please try again.');
-        handleFirestoreError(error, OperationType.CREATE, peerPath);
+        setVoiceError(
+          error instanceof Error && error.message
+            ? error.message
+            : 'Could not connect to Cloudflare Realtime voice. Please try again.',
+        );
+        return;
       }
 
       setJoining(false);
@@ -947,7 +1413,305 @@ export function useVoiceRoom(
         );
       }
     },
-    [cleanupMediaAndConnections, leaveVoice, setSpeakingForUid],
+    [cleanupMediaAndConnections, connectRoomWebSocket, leaveVoice, setSpeakingForUid],
+  );
+
+  // Publish a 720p or 1080p game screen share over Cloudflare Realtime SFU (NVENC / AMD AMF optimized)
+  const startScreenShare = useCallback(
+    async (options: ScreenShareOptions) => {
+      const me = profileRef.current;
+      const pc = sfuPcRef.current;
+      const sessionId = sfuSessionIdRef.current;
+      if (!me || !pc || !sessionId || !activeGroupRef.current) {
+        setVoiceError('Join voice first to share your screen.');
+        return;
+      }
+
+      if (localScreenStreamRef.current) {
+        await stopScreenShare();
+      }
+
+      if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+        setVoiceError('Screen sharing is not supported on this device.');
+        return;
+      }
+
+      const preset = STREAM_QUALITY_PRESETS[options.preset];
+      setVoiceError(null);
+      setStartingScreenShare(true);
+
+      let displayStream: MediaStream;
+      try {
+        const constraints: DisplayMediaStreamOptions & {
+          systemAudio?: 'include' | 'exclude';
+          selfBrowserSurface?: 'include' | 'exclude';
+          surfaceSwitching?: 'include' | 'exclude';
+        } = {
+          video: {
+            width: { ideal: preset.width, max: preset.width },
+            height: { ideal: preset.height, max: preset.height },
+            frameRate: { ideal: preset.fps, max: preset.fps },
+          },
+          audio: options.includeAudio
+            ? {
+                echoCancellation: false,
+                noiseSuppression: false,
+                autoGainControl: false,
+                channelCount: 2,
+                sampleRate: 48000,
+              }
+            : false,
+          systemAudio: options.includeAudio ? 'include' : 'exclude',
+          selfBrowserSurface: 'exclude',
+          surfaceSwitching: 'include',
+        };
+        displayStream = await navigator.mediaDevices.getDisplayMedia(constraints);
+      } catch (error) {
+        setStartingScreenShare(false);
+        const name = error instanceof Error ? error.name : '';
+        if (name !== 'NotAllowedError' && name !== 'AbortError') {
+          setVoiceError('Could not start screen capture.');
+        }
+        return;
+      }
+
+      const videoTrack = displayStream.getVideoTracks()[0];
+      if (!videoTrack) {
+        displayStream.getTracks().forEach((t) => t.stop());
+        setStartingScreenShare(false);
+        setVoiceError('No video track was returned by screen capture.');
+        return;
+      }
+
+      const gameAudioTrack = options.includeAudio ? displayStream.getAudioTracks()[0] : undefined;
+      if ('contentHint' in videoTrack) {
+        try {
+          videoTrack.contentHint = preset.contentHint;
+        } catch {
+          // Ignore
+        }
+      }
+
+      videoTrack.onended = () => {
+        stopScreenShareInternal(true);
+      };
+
+      const suffix = Date.now().toString(36);
+      const videoTrackName = `screen-v-${me.uid}-${suffix}`;
+      const audioTrackName = gameAudioTrack ? `screen-a-${me.uid}-${suffix}` : undefined;
+
+      try {
+        await enqueueSfuOp(async () => {
+          const livePc = sfuPcRef.current;
+          const liveSessionId = sfuSessionIdRef.current;
+          if (!livePc || !liveSessionId || livePc.signalingState === 'closed') {
+            throw new Error('Voice session disconnected.');
+          }
+
+          const videoTransceiver = livePc.addTransceiver(videoTrack, { direction: 'sendonly' });
+          applyCodecPreferences(videoTransceiver, options.codec);
+          localVideoSenderRef.current = videoTransceiver.sender;
+
+          let audioTransceiver: RTCRtpTransceiver | null = null;
+          if (gameAudioTrack) {
+            audioTransceiver = livePc.addTransceiver(gameAudioTrack, { direction: 'sendonly' });
+          }
+
+          const rawOffer = await livePc.createOffer();
+          const tunedSdp = tuneSdpForGameStreaming(
+            rawOffer.sdp || '',
+            preset,
+            Boolean(gameAudioTrack),
+          );
+          await livePc.setLocalDescription({ type: 'offer', sdp: tunedSdp });
+          await waitForIceGathering(livePc, 900);
+
+          const publishedMids: string[] = [];
+          const tracks: SfuTrackSpec[] = [];
+
+          if (!videoTransceiver.mid) {
+            throw new Error('Could not assign video transceiver mid.');
+          }
+          publishedMids.push(videoTransceiver.mid);
+          tracks.push({
+            location: 'local',
+            mid: videoTransceiver.mid,
+            trackName: videoTrackName,
+          });
+
+          if (audioTransceiver?.mid && audioTrackName) {
+            publishedMids.push(audioTransceiver.mid);
+            tracks.push({
+              location: 'local',
+              mid: audioTransceiver.mid,
+              trackName: audioTrackName,
+            });
+          }
+
+          const res = await sfuTracksNew(liveSessionId, {
+            sessionDescription: {
+              type: livePc.localDescription!.type,
+              sdp: livePc.localDescription!.sdp,
+            },
+            tracks,
+          });
+
+          if (!res.sessionDescription) {
+            throw new Error(res.errorDescription || 'Cloudflare SFU rejected screen share tracks.');
+          }
+
+          await livePc.setRemoteDescription(res.sessionDescription);
+          await configureGameVideoSender(videoTransceiver.sender, preset);
+
+          localScreenMidsRef.current = publishedMids;
+        });
+
+        const settingsActual = videoTrack.getSettings();
+        const initialMeta: ScreenShareMeta = {
+          videoTrackName,
+          audioTrackName,
+          width: settingsActual.width || preset.width,
+          height: settingsActual.height || preset.height,
+          fps: Math.round(settingsActual.frameRate || preset.fps),
+          codec: options.codec.toUpperCase(),
+          hwAccelerated: options.codec === 'h264',
+        };
+
+        localScreenStreamRef.current = displayStream;
+        localScreenMetaRef.current = initialMeta;
+        setLocalScreenStream(displayStream);
+        setLocalStreamMeta(initialMeta);
+        setScreenSharing(true);
+        setStartingScreenShare(false);
+        sendRoomSync();
+
+        // Poll real WebRTC outbound encoder stats every 2s to report NVENC/AMF HW status, fps, and Mbps
+        screenStatsPrevSampleRef.current = null;
+        screenStatsTimerRef.current = window.setInterval(() => {
+          const sender = localVideoSenderRef.current;
+          if (!sender) return;
+          void inspectOutboundVideoStats(sender, screenStatsPrevSampleRef.current).then(
+            ({ stats, nextSample }) => {
+              screenStatsPrevSampleRef.current = nextSample;
+              if (!stats) return;
+              setLocalStreamStats(stats);
+              const prevMeta = localScreenMetaRef.current;
+              if (
+                prevMeta &&
+                (prevMeta.hwAccelerated !== stats.hwAccelerated ||
+                  prevMeta.codec !== stats.codec ||
+                  (stats.height > 0 && Math.abs(prevMeta.height - stats.height) > 40))
+              ) {
+                const updated: ScreenShareMeta = {
+                  ...prevMeta,
+                  width: stats.width || prevMeta.width,
+                  height: stats.height || prevMeta.height,
+                  fps: stats.fps || prevMeta.fps,
+                  codec: stats.codec || prevMeta.codec,
+                  hwAccelerated: stats.hwAccelerated,
+                };
+                localScreenMetaRef.current = updated;
+                setLocalStreamMeta(updated);
+                sendRoomSync();
+              }
+            },
+          );
+        }, 2000);
+      } catch (error) {
+        displayStream.getTracks().forEach((t) => {
+          t.onended = null;
+          t.stop();
+        });
+        setStartingScreenShare(false);
+        setVoiceError(
+          error instanceof Error ? error.message : 'Failed to publish screen share to SFU.',
+        );
+      }
+    },
+    [enqueueSfuOp, sendRoomSync, stopScreenShare, stopScreenShareInternal],
+  );
+
+  // Subscribe to a friend's active 720p/1080p stream on demand (saves SFU egress for non-viewers)
+  const watchStream = useCallback(
+    async (streamerUid: string) => {
+      const target = roomPeersRef.current.find(
+        (p) => p.uid === streamerUid && p.sessionId && p.screenShare?.videoTrackName,
+      );
+      if (!target || !target.screenShare) return;
+
+      if (watchingUidRef.current === streamerUid) return;
+      stopWatchingStreamInternal(true);
+
+      watchingUidRef.current = streamerUid;
+      setWatchingUid(streamerUid);
+      watchedMediaStreamRef.current = new MediaStream();
+
+      const videoTrackName = target.screenShare.videoTrackName;
+      const audioTrackName = target.screenShare.audioTrackName;
+
+      await enqueueSfuOp(async () => {
+        const liveSessionId = sfuSessionIdRef.current;
+        const livePc = sfuPcRef.current;
+        if (
+          !liveSessionId ||
+          !livePc ||
+          livePc.signalingState === 'closed' ||
+          watchingUidRef.current !== streamerUid
+        ) {
+          return;
+        }
+
+        try {
+          const tracks: SfuTrackSpec[] = [
+            {
+              location: 'remote',
+              sessionId: target.sessionId,
+              trackName: videoTrackName,
+            },
+          ];
+          if (audioTrackName) {
+            tracks.push({
+              location: 'remote',
+              sessionId: target.sessionId,
+              trackName: audioTrackName,
+            });
+          }
+
+          const res = await sfuTracksNew(liveSessionId, { tracks });
+          const returned = res.tracks || [];
+          const newMids: string[] = [];
+
+          returned.forEach((tr, idx) => {
+            if (!tr.mid || tr.errorCode) return;
+            newMids.push(tr.mid);
+            midMapRef.current.set(tr.mid, {
+              kind: idx === 0 ? 'screen-video' : 'screen-audio',
+              uid: streamerUid,
+              key: `${target.sessionId}:${tracks[idx].trackName}`,
+            });
+          });
+          watchedMidsRef.current = newMids;
+
+          if (res.requiresImmediateRenegotiation && res.sessionDescription) {
+            await livePc.setRemoteDescription(res.sessionDescription);
+            const answer = await livePc.createAnswer();
+            await livePc.setLocalDescription(answer);
+            await waitForIceGathering(livePc, 900);
+            if (livePc.localDescription) {
+              await sfuRenegotiate(liveSessionId, {
+                type: livePc.localDescription.type,
+                sdp: livePc.localDescription.sdp,
+              });
+            }
+          }
+        } catch (error) {
+          console.warn('Could not subscribe to remote stream', error);
+          stopWatchingStreamInternal(false);
+          setVoiceError('Could not connect to that stream. Try watching again.');
+        }
+      });
+    },
+    [enqueueSfuOp, stopWatchingStreamInternal],
   );
 
   const toggleMute = useCallback(async () => {
@@ -960,12 +1724,15 @@ export function useVoiceRoom(
     if (!nextMuted && nextDeafened) {
       nextDeafened = false;
       setDeafened(false);
+      deafenedRef.current = false;
     }
 
     setMuted(nextMuted);
+    mutedRef.current = nextMuted;
     if (nextMuted) {
       setSpeakingForUid(me.uid, false);
     }
+    sendRoomSync();
 
     try {
       await updateDoc(doc(db, 'groups', groupId, 'voicePeers', me.uid), {
@@ -976,7 +1743,7 @@ export function useVoiceRoom(
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `groups/${groupId}/voicePeers/${me.uid}`);
     }
-  }, [setSpeakingForUid]);
+  }, [sendRoomSync, setSpeakingForUid]);
 
   const toggleDeafen = useCallback(async () => {
     const groupId = activeGroupRef.current;
@@ -993,10 +1760,13 @@ export function useVoiceRoom(
     }
 
     setDeafened(nextDeafened);
+    deafenedRef.current = nextDeafened;
     setMuted(nextMuted);
+    mutedRef.current = nextMuted;
     if (nextDeafened || nextMuted) {
       setSpeakingForUid(me.uid, false);
     }
+    sendRoomSync();
 
     try {
       await updateDoc(doc(db, 'groups', groupId, 'voicePeers', me.uid), {
@@ -1007,7 +1777,7 @@ export function useVoiceRoom(
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `groups/${groupId}/voicePeers/${me.uid}`);
     }
-  }, [setSpeakingForUid]);
+  }, [sendRoomSync, setSpeakingForUid]);
 
   // Live timer while connected to a voice room
   useEffect(() => {
@@ -1020,7 +1790,7 @@ export function useVoiceRoom(
     return () => window.clearInterval(timer);
   }, [activeGroupId]);
 
-  // Periodic heartbeat & cleanup on page close
+  // Periodic Firestore heartbeat & cleanup on page close
   useEffect(() => {
     if (!activeGroupId || !profile?.uid) return;
     const uid = profile.uid;
@@ -1045,7 +1815,7 @@ export function useVoiceRoom(
     };
   }, [activeGroupId, profile?.uid]);
 
-  // Subscribe to voicePeers & coordinate WebRTC offers
+  // Subscribe to Firestore voicePeers for room roster & join/leave tones
   useEffect(() => {
     if (!activeGroupId || !profile?.uid) return;
     const groupId = activeGroupId;
@@ -1073,7 +1843,6 @@ export function useVoiceRoom(
 
       const activeUids = new Set(activePeers.map((p) => p.uid));
 
-      // Play subtle tones when other peers join or leave the active voice room
       if (!peerSnapshotReadyRef.current) {
         if (!fromSnapshot) return;
         peerSnapshotReadyRef.current = true;
@@ -1109,35 +1878,6 @@ export function useVoiceRoom(
           }
         }
       }
-
-      Object.keys(peerConnectionsRef.current).forEach((remoteUid) => {
-        if (!activeUids.has(remoteUid)) {
-          closePeerConnection(remoteUid);
-        }
-      });
-
-      activePeers.forEach((peer) => {
-        if (peer.uid === myUid) return;
-        if (peerConnectionsRef.current[peer.uid]) return;
-        const entry = ensurePeerConnection(groupId, peer.uid);
-        if (myUid < peer.uid && !entry.makingOffer) {
-          entry.makingOffer = true;
-          void (async () => {
-            try {
-              const offer = await entry.pc.createOffer({ offerToReceiveAudio: true });
-              await entry.pc.setLocalDescription(offer);
-              await sendSignal(groupId, peer.uid, 'offer', {
-                sdpType: offer.type,
-                sdp: offer.sdp || '',
-              });
-            } catch (error) {
-              console.warn('Could not create WebRTC offer', error);
-            } finally {
-              entry.makingOffer = false;
-            }
-          })();
-        }
-      });
     };
 
     const peersQuery = query(collection(db, 'groups', groupId, 'voicePeers'), limit(20));
@@ -1152,7 +1892,6 @@ export function useVoiceRoom(
       },
     );
 
-    // Periodically re-check staleness so crashed peers age out even when no new snapshots arrive
     const staleTimer = window.setInterval(() => {
       if (latestRawPeers.length > 0) {
         reconcilePeers(false);
@@ -1163,85 +1902,7 @@ export function useVoiceRoom(
       window.clearInterval(staleTimer);
       unsubscribe();
     };
-  }, [activeGroupId, profile?.uid, closePeerConnection, ensurePeerConnection, sendSignal]);
-
-  // Subscribe to incoming WebRTC signals addressed to current user
-  useEffect(() => {
-    if (!activeGroupId || !profile?.uid) return;
-    const groupId = activeGroupId;
-    const myUid = profile.uid;
-
-    const signalsQuery = query(
-      collection(db, 'groups', groupId, 'voiceSignals'),
-      where('toUid', '==', myUid),
-      limit(50),
-    );
-
-    const unsubscribe = onSnapshot(
-      signalsQuery,
-      (snapshot) => {
-        snapshot.docChanges().forEach((change) => {
-          if (change.type !== 'added') return;
-          const sig = change.doc.data() as VoiceSignalRecord;
-          if (handledSignalsRef.current.has(sig.id)) return;
-          handledSignalsRef.current.add(sig.id);
-
-          const entry = ensurePeerConnection(groupId, sig.fromUid);
-          void (async () => {
-            try {
-              if (sig.signalType === 'offer' && sig.sdp) {
-                await entry.pc.setRemoteDescription(
-                  new RTCSessionDescription({ type: 'offer', sdp: sig.sdp }),
-                );
-                while (entry.pendingIce.length > 0) {
-                  const queued = entry.pendingIce.shift();
-                  if (queued) await entry.pc.addIceCandidate(queued);
-                }
-                const answer = await entry.pc.createAnswer();
-                await entry.pc.setLocalDescription(answer);
-                await sendSignal(groupId, sig.fromUid, 'answer', {
-                  sdpType: answer.type,
-                  sdp: answer.sdp || '',
-                });
-              } else if (sig.signalType === 'answer' && sig.sdp) {
-                if (entry.pc.signalingState === 'have-local-offer') {
-                  await entry.pc.setRemoteDescription(
-                    new RTCSessionDescription({ type: 'answer', sdp: sig.sdp }),
-                  );
-                  while (entry.pendingIce.length > 0) {
-                    const queued = entry.pendingIce.shift();
-                    if (queued) await entry.pc.addIceCandidate(queued);
-                  }
-                }
-              } else if (sig.signalType === 'ice' && sig.candidate) {
-                const candidateInit: RTCIceCandidateInit = {
-                  candidate: sig.candidate,
-                  sdpMid: sig.sdpMid || null,
-                  sdpMLineIndex: sig.sdpMLineIndex >= 0 ? sig.sdpMLineIndex : null,
-                };
-                if (entry.pc.remoteDescription) {
-                  await entry.pc.addIceCandidate(candidateInit);
-                } else {
-                  entry.pendingIce.push(candidateInit);
-                }
-              }
-            } catch (error) {
-              console.warn('Error handling WebRTC signal', error);
-            } finally {
-              void deleteDoc(doc(db, 'groups', groupId, 'voiceSignals', sig.id)).catch(
-                () => undefined,
-              );
-            }
-          })();
-        });
-      },
-      (error) => {
-        handleFirestoreError(error, OperationType.LIST, `groups/${groupId}/voiceSignals`);
-      },
-    );
-
-    return unsubscribe;
-  }, [activeGroupId, profile?.uid, ensurePeerConnection, sendSignal]);
+  }, [activeGroupId, profile?.uid]);
 
   // Clean up on unmount
   useEffect(() => {
@@ -1262,7 +1923,24 @@ export function useVoiceRoom(
     liveMicLevel,
     pttActive,
     voiceError,
-    peerStates,
+    connectionState,
+    usingTurnRelay,
+    screenSharing,
+    startingScreenShare,
+    localScreenStream,
+    localStreamStats,
+    localStreamMeta,
+    startScreenShare,
+    stopScreenShare,
+    availableStreams,
+    watchingUid,
+    watchedStream,
+    streamVolume,
+    streamMuted,
+    setStreamVolume,
+    setStreamMuted,
+    watchStream,
+    stopWatchingStream,
     joinVoice,
     leaveVoice,
     toggleMute,

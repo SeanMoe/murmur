@@ -76,7 +76,9 @@ html[data-theme="midnight"] .bg-\[\#7B8FA1\]\/15 { background-color: rgba(96, 16
 html[data-theme="midnight"] .bg-\[\#7B8FA1\]\/20 { background-color: rgba(96, 165, 250, 0.2); }
 html[data-theme="midnight"] .bg-\[\#7B8FA1\]\/60 { background-color: rgba(96, 165, 250, 0.6); }
 html[data-theme="midnight"] .bg-\[\#6E9E87\] { background-color: #34d399; }
+html[data-theme="midnight"] .bg-\[\#6E9E87\]\/12 { background-color: rgba(52, 211, 153, 0.12); }
 html[data-theme="midnight"] .bg-\[\#6E9E87\]\/20 { background-color: rgba(52, 211, 153, 0.16); }
+html[data-theme="midnight"] .bg-\[\#161514\]\/95 { background-color: rgba(13, 17, 23, 0.95); }
 
 html[data-theme="midnight"] .hover\:bg-\[\#1E1C1A\]\/75:hover { background-color: rgba(19, 25, 34, 0.75); }
 html[data-theme="midnight"] .hover\:bg-\[\#262422\]:hover { background-color: #1a2332; }

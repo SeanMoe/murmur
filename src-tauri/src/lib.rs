@@ -24,11 +24,12 @@ fn is_allowed_popup_url(url: &tauri::Url) -> bool {
 }
 
 #[cfg(windows)]
-fn configure_windows_mic_permission(window: &tauri::WebviewWindow) {
+fn configure_windows_media_permissions(window: &tauri::WebviewWindow) {
     use webview2_com::{
         take_pwstr,
         Microsoft::Web::WebView2::Win32::{
-            COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
+            COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY,
+            COREWEBVIEW2_PERMISSION_KIND_CAMERA, COREWEBVIEW2_PERMISSION_KIND_MICROPHONE,
             COREWEBVIEW2_PERMISSION_STATE_ALLOW,
         },
         PermissionRequestedEventHandler,
@@ -46,7 +47,10 @@ fn configure_windows_mic_permission(window: &tauri::WebviewWindow) {
             };
             let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
             args.PermissionKind(&mut kind)?;
-            if kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE {
+            if kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE
+                || kind == COREWEBVIEW2_PERMISSION_KIND_CAMERA
+                || kind == COREWEBVIEW2_PERMISSION_KIND_AUTOPLAY
+            {
                 let mut uri_ptr = PWSTR::null();
                 args.Uri(&mut uri_ptr)?;
                 let uri = take_pwstr(uri_ptr);
@@ -77,23 +81,30 @@ pub fn run() {
         .setup(|app| {
             ptt::spawn_listener(app.handle().clone());
 
-            let main_window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                .title("Murmur")
-                .inner_size(1280.0, 800.0)
-                .min_inner_size(820.0, 560.0)
-                .center()
-                .background_color(Color(0x16, 0x15, 0x14, 0xFF))
-                .on_new_window(|url, _features| {
-                    if is_allowed_popup_url(&url) {
-                        NewWindowResponse::Allow
-                    } else {
-                        NewWindowResponse::Deny
-                    }
-                })
-                .build()?;
+            let builder =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                    .title("Murmur")
+                    .inner_size(1280.0, 800.0)
+                    .min_inner_size(820.0, 560.0)
+                    .center()
+                    .background_color(Color(0x16, 0x15, 0x14, 0xFF))
+                    .on_new_window(|url, _features| {
+                        if is_allowed_popup_url(&url) {
+                            NewWindowResponse::Allow
+                        } else {
+                            NewWindowResponse::Deny
+                        }
+                    });
 
             #[cfg(windows)]
-            configure_windows_mic_permission(&main_window);
+            let builder = builder.additional_browser_args(
+                "--autoplay-policy=no-user-gesture-required --enable-accelerated-video-decode --enable-accelerated-video-encode",
+            );
+
+            let main_window = builder.build()?;
+
+            #[cfg(windows)]
+            configure_windows_media_permissions(&main_window);
 
             #[cfg(not(windows))]
             let _ = main_window;

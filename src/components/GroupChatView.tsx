@@ -7,6 +7,8 @@ import {
   Menu,
   Mic,
   MicOff,
+  MonitorOff,
+  MonitorUp,
   PanelRight,
   Pencil,
   PhoneOff,
@@ -44,9 +46,14 @@ import type {
   VoicePeerRecord,
 } from '../types/hearth';
 import { formatKeyCode, type VoiceInputMode } from '../types/voiceSettings';
+import type { RemoteScreenStream } from '../hooks/useVoiceRoom';
+import type { ScreenShareMeta } from '../lib/realtimeClient';
+import type { LiveStreamStats, ScreenShareOptions } from '../lib/videoEncoder';
 import { Avatar } from './Avatar';
 import { useContextMenu, type ContextMenuEntry } from './ContextMenu';
 import { GroupDetailsDrawer } from './GroupDetailsDrawer';
+import { ScreenShareModal } from './ScreenShareModal';
+import { StreamStage } from './StreamStage';
 
 interface GroupChatViewProps {
   currentUser: UserProfile;
@@ -70,6 +77,18 @@ interface GroupChatViewProps {
   voicePttKey: string;
   voicePttActive: boolean;
   voiceError: string | null;
+  voiceOutputDeviceId: string;
+  voiceUsingTurnRelay: boolean;
+  screenSharing: boolean;
+  startingScreenShare: boolean;
+  localScreenStream: MediaStream | null;
+  localStreamStats: LiveStreamStats | null;
+  localStreamMeta: ScreenShareMeta | null;
+  availableStreams: RemoteScreenStream[];
+  watchingUid: string | null;
+  watchedStream: MediaStream | null;
+  streamVolume: number;
+  streamMuted: boolean;
   detailsOpen: boolean;
   pendingRenameGroupId?: string | null;
   onClearPendingRename: () => void;
@@ -98,6 +117,12 @@ interface GroupChatViewProps {
   onToggleMute: () => Promise<void>;
   onToggleDeafen: () => Promise<void>;
   onClearVoiceError: () => void;
+  onStartScreenShare: (options: ScreenShareOptions) => Promise<void>;
+  onStopScreenShare: () => Promise<void>;
+  onWatchStream: (streamerUid: string) => Promise<void>;
+  onStopWatchingStream: () => Promise<void>;
+  onSetStreamVolume: (vol: number) => void;
+  onSetStreamMuted: (muted: boolean) => void;
 }
 
 export function GroupChatView({
@@ -122,6 +147,18 @@ export function GroupChatView({
   voicePttKey,
   voicePttActive,
   voiceError,
+  voiceOutputDeviceId,
+  voiceUsingTurnRelay,
+  screenSharing,
+  startingScreenShare,
+  localScreenStream,
+  localStreamStats,
+  localStreamMeta,
+  availableStreams,
+  watchingUid,
+  watchedStream,
+  streamVolume,
+  streamMuted,
   detailsOpen,
   pendingRenameGroupId,
   onClearPendingRename,
@@ -146,6 +183,12 @@ export function GroupChatView({
   onToggleMute,
   onToggleDeafen,
   onClearVoiceError,
+  onStartScreenShare,
+  onStopScreenShare,
+  onWatchStream,
+  onStopWatchingStream,
+  onSetStreamVolume,
+  onSetStreamMuted,
 }: GroupChatViewProps) {
   const [composer, setComposer] = useState('');
   const [sending, setSending] = useState(false);
@@ -154,6 +197,7 @@ export function GroupChatView({
   const [editDraft, setEditDraft] = useState('');
   const [renamingHeader, setRenamingHeader] = useState(false);
   const [headerNameDraft, setHeaderNameDraft] = useState(displayTitle);
+  const [screenShareModalOpen, setScreenShareModalOpen] = useState(false);
   const [replyTarget, setReplyTarget] = useState<{ authorName: string; snippet: string } | null>(
     null,
   );
@@ -559,6 +603,36 @@ export function GroupChatView({
                 </button>
                 <button
                   type="button"
+                  disabled={startingScreenShare}
+                  onClick={() => {
+                    if (screenSharing) {
+                      void onStopScreenShare();
+                    } else {
+                      setScreenShareModalOpen(true);
+                    }
+                  }}
+                  className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 ${
+                    screenSharing
+                      ? 'bg-[#6E9E87]/20 text-[#8EC2A8] hover:bg-[#6E9E87]/30'
+                      : 'bg-[#262422] text-[#EAE6E1] hover:bg-[#2D2A27]'
+                  }`}
+                  title={
+                    screenSharing
+                      ? 'Stop sharing screen'
+                      : 'Share game or screen (720p / 1080p NVENC & AMF)'
+                  }
+                >
+                  {screenSharing ? (
+                    <MonitorOff className="h-3.5 w-3.5" />
+                  ) : (
+                    <MonitorUp className="h-3.5 w-3.5" />
+                  )}
+                  <span className="hidden sm:inline">
+                    {startingScreenShare ? 'Starting…' : screenSharing ? 'Stop share' : 'Share'}
+                  </span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => void onLeaveVoice()}
                   className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#C96D61]/15 px-3 text-xs font-medium text-[#C96D61] transition-colors hover:bg-[#C96D61]/25 whitespace-nowrap shrink-0"
                 >
@@ -602,6 +676,38 @@ export function GroupChatView({
               <X className="h-3.5 w-3.5" />
             </button>
           </div>
+        )}
+
+        {/* Cloudflare Realtime SFU Live Game / Screen Share Stage */}
+        {isInThisVoiceRoom && (
+          <StreamStage
+            currentDisplayName={currentUser.displayName}
+            screenSharing={screenSharing}
+            localScreenStream={localScreenStream}
+            localStreamStats={localStreamStats}
+            localStreamMeta={localStreamMeta}
+            availableStreams={availableStreams}
+            watchingUid={watchingUid}
+            watchedStream={watchedStream}
+            streamVolume={streamVolume}
+            streamMuted={streamMuted}
+            voiceDeafened={voiceDeafened}
+            outputDeviceId={voiceOutputDeviceId}
+            usingTurnRelay={voiceUsingTurnRelay}
+            onSetStreamVolume={onSetStreamVolume}
+            onSetStreamMuted={onSetStreamMuted}
+            onWatchStream={onWatchStream}
+            onStopWatching={onStopWatchingStream}
+            onStopScreenShare={onStopScreenShare}
+          />
+        )}
+
+        {screenShareModalOpen && (
+          <ScreenShareModal
+            starting={startingScreenShare}
+            onStart={onStartScreenShare}
+            onClose={() => setScreenShareModalOpen(false)}
+          />
         )}
 
         {/* Message Stream */}
