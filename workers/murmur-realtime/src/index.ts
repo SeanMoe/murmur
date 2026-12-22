@@ -81,6 +81,8 @@ const FREE_TIER_GB = 1000;
 const PRICE_PER_GB_DOLLARS = 0.05;
 const BYTES_PER_GB = 1_000_000_000;
 const BUDGET_DO_NAME = '__monthly_budget__';
+const AUTH_HANDOFF_DO_NAME = '__auth_handoff__';
+const HANDOFF_TTL_MS = 10 * 60 * 1000; // 10 minutes
 
 // Isolate-scoped caches
 let cachedJwks: { keys: JsonWebKey[]; expiresAt: number } | null = null;
@@ -250,6 +252,157 @@ async function authenticateRequest(
 
 function isValidSafeId(value: string): boolean {
   return /^[a-zA-Z0-9_-]{1,128}$/.test(value);
+}
+
+function isValidHandshakeId(value: string): boolean {
+  return /^[a-zA-Z0-9_-]{20,64}$/.test(value);
+}
+
+function renderAuthCallbackHtml(): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Murmur — Sign in</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: #161514;
+      color: #EAE6E1;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    .card {
+      width: 100%;
+      max-width: 420px;
+      background: #1E1C1A;
+      border: 1px solid rgba(255, 248, 240, 0.1);
+      border-radius: 16px;
+      padding: 28px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+    }
+    .brand {
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      margin: 0 0 18px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 999px;
+      background: #6E9E87;
+      display: inline-block;
+    }
+    h1 {
+      font-size: 17px;
+      font-weight: 600;
+      margin: 0 0 8px;
+    }
+    p {
+      font-size: 13px;
+      line-height: 1.55;
+      color: #9E9890;
+      margin: 0 0 18px;
+    }
+    .status-ok { color: #8EC2A8; }
+    .status-err { color: #E5A39B; }
+    .btn {
+      width: 100%;
+      height: 40px;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 248, 240, 0.12);
+      background: #262422;
+      color: #EAE6E1;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn:hover { background: #2D2A27; }
+    .hint {
+      margin-top: 12px;
+      font-size: 11px;
+      color: #76716A;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand"><span class="dot"></span><span>Murmur</span></div>
+    <h1 id="title">Completing sign-in…</h1>
+    <p id="desc">Sending your one-time sign-in confirmation back to the Murmur desktop app.</p>
+    <button id="copyBtn" class="btn" type="button" style="display:none">Copy sign-in link</button>
+    <div id="hint" class="hint"></div>
+  </main>
+  <script>
+    (async function () {
+      const titleEl = document.getElementById('title');
+      const descEl = document.getElementById('desc');
+      const copyBtn = document.getElementById('copyBtn');
+      const hintEl = document.getElementById('hint');
+      const fullLink = window.location.href;
+      const params = new URLSearchParams(window.location.search);
+      const h = params.get('h') || '';
+      const hasCode = params.has('oobCode');
+
+      function enableCopy(message) {
+        copyBtn.style.display = 'block';
+        copyBtn.onclick = async function () {
+          try {
+            await navigator.clipboard.writeText(fullLink);
+            copyBtn.textContent = 'Copied! Paste into Murmur';
+          } catch {
+            hintEl.textContent = 'Copy the full URL from your browser address bar and paste it into Murmur.';
+          }
+        };
+        if (message) hintEl.textContent = message;
+      }
+
+      if (!hasCode) {
+        titleEl.textContent = 'Invalid sign-in link';
+        titleEl.className = 'status-err';
+        descEl.textContent = 'This link is missing its verification code. Request a fresh sign-in link from Murmur.';
+        return;
+      }
+
+      if (!h) {
+        titleEl.textContent = 'Almost done';
+        descEl.textContent = 'Copy this sign-in link and paste it into the Murmur desktop app to finish signing in.';
+        enableCopy();
+        return;
+      }
+
+      try {
+        const res = await fetch('/api/auth/handoff', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ h, link: fullLink }),
+        });
+        if (!res.ok) throw new Error('handoff_failed');
+        titleEl.textContent = "You're signed in!";
+        titleEl.className = 'status-ok';
+        descEl.textContent = 'Murmur is finishing sign-in automatically. You can close this browser tab and return to Murmur.';
+        enableCopy('Opened on a different device? Copy the link above and paste it into Murmur.');
+      } catch {
+        titleEl.textContent = 'Return to Murmur';
+        descEl.textContent = 'Automatic handoff could not complete. Copy the link below and paste it into Murmur to finish signing in.';
+        enableCopy();
+      }
+    })();
+  </script>
+</body>
+</html>`;
 }
 
 async function queryExactCloudflareMonthlyEgressBytes(env: Env): Promise<number | null> {
@@ -446,6 +599,13 @@ export class RoomCoordinator extends DurableObject<Env> {
           updated_at INTEGER NOT NULL DEFAULT 0
         )
       `);
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS auth_handoffs (
+          id TEXT PRIMARY KEY,
+          link TEXT NOT NULL,
+          expires_at INTEGER NOT NULL
+        )
+      `);
     });
   }
 
@@ -551,6 +711,40 @@ export class RoomCoordinator extends DurableObject<Env> {
       const delta = Number(body.bytes || 0);
       const total = delta > 0 ? this.addStoredMonthBytes(month, delta) : this.getStoredMonthBytes(month);
       return Response.json({ month, bytes: total });
+    }
+
+    // Internal one-time passwordless auth handoff routes (invoked on __auth_handoff__ DO)
+    if (url.pathname === '/handoff/put' && request.method === 'POST') {
+      const now = Date.now();
+      this.ctx.storage.sql.exec('DELETE FROM auth_handoffs WHERE expires_at <= ?', now);
+      const body = (await request.json().catch(() => ({}))) as { id?: string; link?: string };
+      if (!body.id || !body.link) {
+        return Response.json({ error: 'Invalid handoff' }, { status: 400 });
+      }
+      this.ctx.storage.sql.exec(
+        `INSERT INTO auth_handoffs (id, link, expires_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET link = excluded.link, expires_at = excluded.expires_at`,
+        body.id,
+        body.link,
+        now + HANDOFF_TTL_MS,
+      );
+      return Response.json({ ok: true });
+    }
+    if (url.pathname === '/handoff/take' && request.method === 'GET') {
+      const now = Date.now();
+      const id = url.searchParams.get('id') || '';
+      if (!id) return Response.json({ ready: false });
+      const rows = this.ctx.storage.sql
+        .exec<{ link: string; expires_at: number }>(
+          'SELECT link, expires_at FROM auth_handoffs WHERE id = ?',
+          id,
+        )
+        .toArray();
+      if (rows.length === 0) return Response.json({ ready: false });
+      this.ctx.storage.sql.exec('DELETE FROM auth_handoffs WHERE id = ? OR expires_at <= ?', id, now);
+      if (rows[0].expires_at <= now) return Response.json({ ready: false });
+      return Response.json({ ready: true, link: rows[0].link });
     }
 
     if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
@@ -722,6 +916,67 @@ export default {
       });
     }
 
+    // Passwordless email sign-in callback page (opened in user's default browser from email)
+    if (request.method === 'GET' && pathname === '/auth/callback') {
+      return new Response(renderAuthCallbackHtml(), {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+
+    // One-time auth link handoff (browser callback page -> waiting Murmur desktop app)
+    if (request.method === 'POST' && pathname === '/api/auth/handoff') {
+      const body = (await request.json().catch(() => ({}))) as { h?: string; link?: string };
+      const h = typeof body.h === 'string' ? body.h.trim() : '';
+      const link = typeof body.link === 'string' ? body.link.trim() : '';
+      if (!isValidHandshakeId(h) || link.length > 2048) {
+        return jsonResponse(request, { error: 'Invalid handoff payload' }, 400);
+      }
+      let parsedLink: URL;
+      try {
+        parsedLink = new URL(link);
+      } catch {
+        return jsonResponse(request, { error: 'Invalid sign-in URL' }, 400);
+      }
+      if (
+        parsedLink.origin !== url.origin ||
+        parsedLink.pathname !== '/auth/callback' ||
+        !parsedLink.searchParams.has('oobCode')
+      ) {
+        return jsonResponse(request, { error: 'Unexpected sign-in URL' }, 400);
+      }
+      const handoffStub = env.ROOMS.getByName(AUTH_HANDOFF_DO_NAME);
+      const res = await handoffStub.fetch('https://internal/handoff/put', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: h, link }),
+      });
+      return jsonResponse(request, { ok: res.ok }, res.ok ? 200 : 500);
+    }
+
+    if (request.method === 'GET' && pathname === '/api/auth/handoff') {
+      const h = (url.searchParams.get('h') || '').trim();
+      if (!isValidHandshakeId(h)) {
+        return jsonResponse(request, { ready: false }, 200);
+      }
+      const handoffStub = env.ROOMS.getByName(AUTH_HANDOFF_DO_NAME);
+      const res = await handoffStub.fetch(
+        `https://internal/handoff/take?id=${encodeURIComponent(h)}`,
+      );
+      const data = await res.json();
+      return new Response(JSON.stringify(data), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-store',
+          ...buildCorsHeaders(request),
+        },
+      });
+    }
+
     const user = await authenticateRequest(request, env);
     if (!user) {
       return jsonResponse(request, { error: 'Unauthorized' }, 401);
@@ -757,7 +1012,7 @@ export default {
     const wsMatch = pathname.match(/^\/api\/rooms\/([^/]+)\/ws$/);
     if (request.method === 'GET' && wsMatch) {
       const groupId = decodeURIComponent(wsMatch[1]);
-      if (!isValidSafeId(groupId) || groupId === BUDGET_DO_NAME) {
+      if (!isValidSafeId(groupId) || groupId === BUDGET_DO_NAME || groupId === AUTH_HANDOFF_DO_NAME) {
         return jsonResponse(request, { error: 'Invalid groupId' }, 400);
       }
       const stub = env.ROOMS.getByName(groupId);

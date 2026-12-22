@@ -1,4 +1,4 @@
-import { ArrowDownToLine, ArrowRight, KeyRound, Mail, Palette, Volume2 } from 'lucide-react';
+import { ArrowDownToLine, ArrowRight, KeyRound, Loader2, Mail, Palette, Volume2 } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 import type { AppUpdaterState } from '../hooks/useAppUpdater';
 import { useAuth } from '../hooks/useAuth';
@@ -20,6 +20,7 @@ export function SignInScreen({ theme, onToggleTheme, updater }: SignInScreenProp
     completeEmailSignInLink,
     resetEmailSignIn,
     emailLinkSentTo,
+    waitingForOneClickLink,
     pendingBrowserLink,
     signingIn,
     authError,
@@ -27,6 +28,7 @@ export function SignInScreen({ theme, onToggleTheme, updater }: SignInScreenProp
 
   const [email, setEmail] = useState(emailLinkSentTo || '');
   const [pastedLink, setPastedLink] = useState('');
+  const [showManualPaste, setShowManualPaste] = useState(false);
   const isDesktop = isTauriDesktop();
 
   const handleSendLink = async (e: FormEvent) => {
@@ -153,31 +155,50 @@ export function SignInScreen({ theme, onToggleTheme, updater }: SignInScreenProp
                       <span className="font-mono text-[#6E9E87]">{emailLinkSentTo}</span>
                     </div>
                     <p className="mt-1 text-[11px] leading-relaxed text-[#9E9890]">
-                      {isDesktop
-                        ? 'Open the email, right-click the sign-in link → Copy link address, and paste it below to authenticate without a password.'
-                        : 'Click the link in your email, or copy and paste the link URL below to finish signing in.'}
+                      {isDesktop && waitingForOneClickLink
+                        ? 'Open the email and click the sign-in link—Murmur will sign you in automatically.'
+                        : 'Click the link in your email, or paste the sign-in link URL below.'}
                     </p>
                   </div>
                 </div>
 
-                <input
-                  type="url"
-                  required
-                  autoFocus
-                  placeholder="Paste sign-in link from your email…"
-                  value={pastedLink}
-                  onChange={(e) => setPastedLink(e.target.value)}
-                  className="h-10 w-full rounded-lg border border-[rgba(255,248,240,0.12)] bg-[#161514] px-3 font-mono text-xs text-[#EAE6E1] placeholder:font-sans placeholder:text-[#76716A] outline-none transition-colors focus:border-[#7B8FA1]"
-                />
+                {isDesktop && waitingForOneClickLink && (
+                  <div className="flex items-center gap-2 rounded-lg border border-[rgba(255,248,240,0.08)] bg-[#161514]/80 px-3 py-2 text-xs text-[#9E9890]">
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#6E9E87]" />
+                    <span>Waiting for you to click the email link…</span>
+                  </div>
+                )}
 
-                <button
-                  type="submit"
-                  disabled={signingIn || !pastedLink.trim()}
-                  className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-[#EAE6E1] px-4 text-sm font-semibold text-[#161514] transition-colors hover:bg-white disabled:cursor-not-allowed disabled:opacity-60"
-                >
-                  <KeyRound className="h-4 w-4" />
-                  <span>{signingIn ? 'Verifying…' : 'Verify & sign in'}</span>
-                </button>
+                {(!isDesktop || !waitingForOneClickLink || showManualPaste) ? (
+                  <>
+                    <input
+                      type="url"
+                      required
+                      autoFocus={!waitingForOneClickLink}
+                      placeholder="Paste sign-in link from your email…"
+                      value={pastedLink}
+                      onChange={(e) => setPastedLink(e.target.value)}
+                      className="h-10 w-full rounded-lg border border-[rgba(255,248,240,0.12)] bg-[#161514] px-3 font-mono text-xs text-[#EAE6E1] placeholder:font-sans placeholder:text-[#76716A] outline-none transition-colors focus:border-[#7B8FA1]"
+                    />
+
+                    <button
+                      type="submit"
+                      disabled={signingIn || !pastedLink.trim()}
+                      className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-[#EAE6E1] px-4 text-sm font-semibold text-[#161514] transition-colors hover:bg-white disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      <KeyRound className="h-4 w-4" />
+                      <span>{signingIn ? 'Verifying…' : 'Verify & sign in'}</span>
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setShowManualPaste(true)}
+                    className="text-[11px] text-[#76716A] underline-offset-2 transition-colors hover:text-[#EAE6E1] hover:underline"
+                  >
+                    Opened on another device? Paste link manually
+                  </button>
+                )}
 
                 <div className="flex items-center justify-between pt-0.5 text-[11px] text-[#9E9890]">
                   <button
