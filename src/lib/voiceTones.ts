@@ -1,4 +1,4 @@
-export type VoiceToneKind = 'join' | 'leave';
+export type VoiceToneKind = 'join' | 'leave' | 'message';
 
 let sharedToneCtx: AudioContext | null = null;
 let lastSinkId = '';
@@ -92,10 +92,13 @@ export function playVoiceTone(
       // Warm ascending two-note chime: E5 (659 Hz) -> B5 (988 Hz)
       scheduleNote(ctx, now, 659.25, 0.11, baseGain, 'sine');
       scheduleNote(ctx, now + 0.065, 987.77, 0.16, baseGain * 0.9, 'sine');
-    } else {
+    } else if (kind === 'leave') {
       // Distinct soft descending two-note tone: G5 (784 Hz) -> D5 (587 Hz)
       scheduleNote(ctx, now, 783.99, 0.1, baseGain * 0.9, 'triangle');
       scheduleNote(ctx, now + 0.065, 587.33, 0.16, baseGain * 0.85, 'sine');
+    } else {
+      // Gentle, subtle single-note direct message ping: A5 (880 Hz)
+      scheduleNote(ctx, now, 880, 0.12, baseGain * 0.65, 'sine');
     }
   })();
 }

@@ -19,10 +19,12 @@ import { SignInScreen } from './components/SignInScreen';
 import { VoiceSettingsModal } from './components/VoiceSettingsModal';
 import { useAppUpdater } from './hooks/useAppUpdater';
 import { FirebaseProvider, useAuth } from './hooks/useAuth';
+import { useDmUnreads } from './hooks/useDmUnreads';
 import { useVoiceRoom } from './hooks/useVoiceRoom';
 import { VOICE_PEER_STALE_MS, type EmojiKey } from './lib/constants';
 import { db, handleFirestoreError, OperationType } from './lib/firebase';
 import { loadTheme, saveTheme, type AppTheme } from './lib/theme';
+import { playVoiceTone } from './lib/voiceTones';
 import {
   acceptFriendRequest,
   addMemberToGroup,
@@ -100,6 +102,7 @@ function HearthWorkspace() {
 
   const [friendships, setFriendships] = useState<FriendshipRecord[]>([]);
   const [userGroups, setUserGroups] = useState<UserGroupIndex[]>([]);
+  const [userGroupsLoaded, setUserGroupsLoaded] = useState(false);
   const [profilesMap, setProfilesMap] = useState<Record<string, UserProfile>>({});
 
   // Active group state
@@ -146,8 +149,10 @@ function HearthWorkspace() {
   useEffect(() => {
     if (!authReady || !uid) {
       setUserGroups([]);
+      setUserGroupsLoaded(false);
       return;
     }
+    setUserGroupsLoaded(false);
     const path = `users/${uid}/groups`;
     const q = query(
       collection(db, 'users', uid, 'groups'),
@@ -158,6 +163,7 @@ function HearthWorkspace() {
       q,
       (snapshot) => {
         setUserGroups(snapshot.docs.map((d) => d.data() as UserGroupIndex));
+        setUserGroupsLoaded(true);
       },
       (error) => {
         handleFirestoreError(error, OperationType.LIST, path);
@@ -319,6 +325,28 @@ function HearthWorkspace() {
     }
     return { namedGroups: named, dmGroups: dms };
   }, [userGroups]);
+
+  const handleNewDmUnread = useCallback(() => {
+    if (voice.deafened) return;
+    playVoiceTone('message', voiceSettings.outputVolume, voiceSettings.outputDeviceId);
+  }, [voice.deafened, voiceSettings.outputVolume, voiceSettings.outputDeviceId]);
+
+  const { dmUnreadCounts, totalDmUnread, markDmRead } = useDmUnreads({
+    uid,
+    dmGroups,
+    userGroupsLoaded,
+    activeGroupId,
+    activeMessages: messages,
+    onNewUnread: handleNewDmUnread,
+  });
+
+  useEffect(() => {
+    document.title =
+      totalDmUnread > 0 ? `(${totalDmUnread > 99 ? '99+' : totalDmUnread}) Murmur` : 'Murmur';
+    return () => {
+      document.title = 'Murmur';
+    };
+  }, [totalDmUnread]);
 
   const acceptedFriends = useMemo(() => {
     if (!uid) return [];
@@ -544,6 +572,7 @@ function HearthWorkspace() {
         dms={dmGroups}
         profilesMap={profilesMap}
         pendingIncomingCount={pendingIncomingCount}
+        dmUnreadCounts={dmUnreadCounts}
         voiceActiveGroupId={voice.activeGroupId}
         voiceActiveGroupName={voice.activeGroupName}
         voiceMuted={voice.muted}
@@ -568,6 +597,7 @@ function HearthWorkspace() {
           setCreateGroupInitialUid(friendUid);
           setCreateGroupOpen(true);
         }}
+        onMarkDmRead={markDmRead}
         onSignOut={() => void handleSignOut()}
         theme={theme}
         onToggleTheme={handleToggleTheme}

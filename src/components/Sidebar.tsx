@@ -33,6 +33,7 @@ interface SidebarProps {
   dms: UserGroupIndex[];
   profilesMap: Record<string, UserProfile>;
   pendingIncomingCount: number;
+  dmUnreadCounts: Record<string, number>;
   voiceActiveGroupId: string | null;
   voiceActiveGroupName: string;
   voiceMuted: boolean;
@@ -51,6 +52,7 @@ interface SidebarProps {
   onRequestRenameGroup: (groupId: string) => void;
   onRequestLeaveGroup: (groupId: string, groupName: string) => void;
   onStartGroupWithFriend: (friendUid: string) => void;
+  onMarkDmRead: (groupId: string) => void;
   onSignOut: () => void;
   theme: AppTheme;
   onToggleTheme: () => void;
@@ -66,6 +68,7 @@ export function Sidebar({
   dms,
   profilesMap,
   pendingIncomingCount,
+  dmUnreadCounts,
   voiceActiveGroupId,
   voiceActiveGroupName,
   voiceMuted,
@@ -84,6 +87,7 @@ export function Sidebar({
   onRequestRenameGroup,
   onRequestLeaveGroup,
   onStartGroupWithFriend,
+  onMarkDmRead,
   onSignOut,
   theme,
   onToggleTheme,
@@ -301,9 +305,22 @@ export function Sidebar({
 
         {/* Direct Messages */}
         <div className="mt-5">
-          <div className="px-2.5 pb-1.5">
-            <span className="text-xs font-medium text-[#76716A]">Direct messages</span>
-          </div>
+          {(() => {
+            const totalDmUnread = Object.values(dmUnreadCounts).reduce((sum, n) => sum + n, 0);
+            return (
+              <div className="flex items-center justify-between px-2.5 pb-1.5">
+                <span className="text-xs font-medium text-[#76716A]">Direct messages</span>
+                {totalDmUnread > 0 && (
+                  <span
+                    className="font-mono text-[11px] font-semibold tabular-nums text-[#7B8FA1]"
+                    title={`${totalDmUnread} unread direct ${totalDmUnread === 1 ? 'message' : 'messages'}`}
+                  >
+                    {totalDmUnread > 99 ? '99+' : totalDmUnread}
+                  </span>
+                )}
+              </div>
+            );
+          })()}
 
           {dms.length === 0 ? (
             <p className="px-2.5 py-1.5 text-xs text-[#76716A]">
@@ -317,11 +334,18 @@ export function Sidebar({
                 const otherProfile = profilesMap[dm.otherUid];
                 const label = otherProfile?.displayName || dm.name;
                 const voiceCount = (voicePeersByGroup[dm.groupId] || []).length;
+                const unreadCount = dmUnreadCounts[dm.groupId] || 0;
+                const previewTitle =
+                  dm.lastMessagePreview && dm.lastMessagePreview !== 'Direct chat ready'
+                    ? dm.lastMessagePreview
+                    : undefined;
                 return (
                   <li key={dm.groupId}>
                     <button
                       type="button"
+                      title={previewTitle}
                       onClick={() => {
+                        onMarkDmRead(dm.groupId);
                         onSelectGroup(dm.groupId);
                         onCloseMobile();
                       }}
@@ -345,9 +369,17 @@ export function Sidebar({
                             label: 'Open chat',
                             icon: <MessageSquare className="h-3.5 w-3.5" />,
                             onSelect: () => {
+                              onMarkDmRead(dm.groupId);
                               onSelectGroup(dm.groupId);
                               onCloseMobile();
                             },
+                          });
+                        }
+                        if (unreadCount > 0) {
+                          items.push({
+                            label: 'Mark as read',
+                            icon: <Check className="h-3.5 w-3.5" />,
+                            onSelect: () => onMarkDmRead(dm.groupId),
                           });
                         }
                         if (dm.otherUid) {
@@ -370,19 +402,39 @@ export function Sidebar({
                       className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
                         isActive
                           ? 'bg-[#262422] text-[#EAE6E1]'
-                          : 'text-[#9E9890] hover:bg-[#262422]/70 hover:text-[#EAE6E1]'
+                          : unreadCount > 0
+                            ? 'text-[#EAE6E1] hover:bg-[#262422]/70'
+                            : 'text-[#9E9890] hover:bg-[#262422]/70 hover:text-[#EAE6E1]'
                       }`}
                     >
                       <span className="flex min-w-0 items-center gap-2">
                         <Avatar name={label} photoURL={otherProfile?.photoURL} size="xs" />
-                        <span className="truncate text-sm font-medium">{label}</span>
-                      </span>
-                      {voiceCount > 0 && (
                         <span
-                          className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] tabular-nums text-[#6E9E87]"
-                          title={`${voiceCount} in voice`}
+                          className={`truncate text-sm ${
+                            unreadCount > 0 && !isActive ? 'font-semibold' : 'font-medium'
+                          }`}
                         >
-                          <Volume2 className="h-3 w-3" aria-hidden="true" />
+                          {label}
+                        </span>
+                      </span>
+                      {(voiceCount > 0 || unreadCount > 0) && (
+                        <span className="flex shrink-0 items-center gap-1.5">
+                          {voiceCount > 0 && (
+                            <span
+                              className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] tabular-nums text-[#6E9E87]"
+                              title={`${voiceCount} in voice`}
+                            >
+                              <Volume2 className="h-3 w-3" aria-hidden="true" />
+                            </span>
+                          )}
+                          {unreadCount > 0 && (
+                            <span
+                              className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-[#7B8FA1] px-1.5 font-mono text-[11px] font-semibold leading-none tabular-nums text-[#161514]"
+                              aria-label={`${unreadCount >= 25 ? '25 or more' : unreadCount} unread messages`}
+                            >
+                              {unreadCount >= 25 ? '25+' : unreadCount}
+                            </span>
+                          )}
                         </span>
                       )}
                     </button>
