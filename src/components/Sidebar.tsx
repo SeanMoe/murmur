@@ -33,6 +33,7 @@ interface SidebarProps {
   dms: UserGroupIndex[];
   profilesMap: Record<string, UserProfile>;
   pendingIncomingCount: number;
+  groupUnreadCounts: Record<string, number>;
   dmUnreadCounts: Record<string, number>;
   voiceActiveGroupId: string | null;
   voiceActiveGroupName: string;
@@ -52,6 +53,7 @@ interface SidebarProps {
   onRequestRenameGroup: (groupId: string) => void;
   onRequestLeaveGroup: (groupId: string, groupName: string) => void;
   onStartGroupWithFriend: (friendUid: string) => void;
+  onMarkGroupRead: (groupId: string) => void;
   onMarkDmRead: (groupId: string) => void;
   onSignOut: () => void;
   theme: AppTheme;
@@ -68,6 +70,7 @@ export function Sidebar({
   dms,
   profilesMap,
   pendingIncomingCount,
+  groupUnreadCounts,
   dmUnreadCounts,
   voiceActiveGroupId,
   voiceActiveGroupName,
@@ -87,6 +90,7 @@ export function Sidebar({
   onRequestRenameGroup,
   onRequestLeaveGroup,
   onStartGroupWithFriend,
+  onMarkGroupRead,
   onMarkDmRead,
   onSignOut,
   theme,
@@ -220,11 +224,13 @@ export function Sidebar({
                 const isVoiceHere = voiceActiveGroupId === group.groupId;
                 const voicePeers = voicePeersByGroup[group.groupId] || [];
                 const voiceCount = voicePeers.length;
+                const unreadCount = groupUnreadCounts[group.groupId] || 0;
                 return (
                   <li key={group.groupId}>
                     <button
                       type="button"
                       onClick={() => {
+                        onMarkGroupRead(group.groupId);
                         onSelectGroup(group.groupId);
                         onCloseMobile();
                       }}
@@ -248,9 +254,17 @@ export function Sidebar({
                             label: 'Open chat',
                             icon: <MessageSquare className="h-3.5 w-3.5" />,
                             onSelect: () => {
+                              onMarkGroupRead(group.groupId);
                               onSelectGroup(group.groupId);
                               onCloseMobile();
                             },
+                          });
+                        }
+                        if (unreadCount > 0) {
+                          items.push({
+                            label: 'Mark as read',
+                            icon: <Check className="h-3.5 w-3.5" />,
+                            onSelect: () => onMarkGroupRead(group.groupId),
                           });
                         }
                         items.push(
@@ -275,24 +289,44 @@ export function Sidebar({
                       className={`group flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors ${
                         isActive
                           ? 'bg-[#262422] text-[#EAE6E1]'
-                          : 'text-[#9E9890] hover:bg-[#262422]/70 hover:text-[#EAE6E1]'
+                          : unreadCount > 0
+                            ? 'text-[#EAE6E1] hover:bg-[#262422]/70'
+                            : 'text-[#9E9890] hover:bg-[#262422]/70 hover:text-[#EAE6E1]'
                       }`}
                     >
                       <span className="min-w-0 flex-1">
-                        <span className="block truncate text-sm font-medium">{group.name}</span>
+                        <span
+                          className={`block truncate text-sm ${
+                            unreadCount > 0 && !isActive ? 'font-semibold' : 'font-medium'
+                          }`}
+                        >
+                          {group.name}
+                        </span>
                         {group.lastMessagePreview && (
                           <span className="block truncate text-[11px] text-[#76716A]">
                             {group.lastMessagePreview}
                           </span>
                         )}
                       </span>
-                      {voiceCount > 0 && (
-                        <span
-                          className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] tabular-nums text-[#6E9E87]"
-                          title={`${voiceCount} in voice`}
-                        >
-                          <Volume2 className="h-3 w-3" aria-hidden="true" />
-                          <span>{voiceCount}</span>
+                      {(voiceCount > 0 || unreadCount > 0) && (
+                        <span className="flex shrink-0 items-center gap-1.5">
+                          {voiceCount > 0 && (
+                            <span
+                              className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] tabular-nums text-[#6E9E87]"
+                              title={`${voiceCount} in voice`}
+                            >
+                              <Volume2 className="h-3 w-3" aria-hidden="true" />
+                              <span>{voiceCount}</span>
+                            </span>
+                          )}
+                          {unreadCount > 0 && (
+                            <span
+                              className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-[#7B8FA1] px-1.5 font-mono text-[11px] font-semibold leading-none tabular-nums text-[#161514]"
+                              aria-label={`${unreadCount >= 25 ? '25 or more' : unreadCount} unread messages`}
+                            >
+                              {unreadCount >= 25 ? '25+' : unreadCount}
+                            </span>
+                          )}
                         </span>
                       )}
                     </button>

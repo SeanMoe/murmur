@@ -22,7 +22,11 @@ type PendingUpdate = NonNullable<
 const INITIAL_CHECK_DELAY_MS = 3_000;
 const PERIODIC_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000; // 4 hours
 
-export function useAppUpdater(): AppUpdaterState {
+interface UseAppUpdaterOptions {
+  onBeforeInstall?: () => Promise<void>;
+}
+
+export function useAppUpdater(options?: UseAppUpdaterOptions): AppUpdaterState {
   const [currentVersion, setCurrentVersion] = useState<string | null>(null);
   const [availableVersion, setAvailableVersion] = useState<string | null>(null);
   const [status, setStatus] = useState<UpdaterStatus>('idle');
@@ -32,7 +36,9 @@ export function useAppUpdater(): AppUpdaterState {
 
   const pendingUpdateRef = useRef<PendingUpdate | null>(null);
   const statusRef = useRef<UpdaterStatus>('idle');
+  const onBeforeInstallRef = useRef(options?.onBeforeInstall);
   statusRef.current = status;
+  onBeforeInstallRef.current = options?.onBeforeInstall;
 
   useEffect(() => {
     if (!isTauriDesktop()) return;
@@ -127,7 +133,7 @@ export function useAppUpdater(): AppUpdaterState {
     let downloadedBytes = 0;
 
     try {
-      await update.downloadAndInstall((event) => {
+      await update.download((event) => {
         if (event.event === 'Started') {
           totalBytes = event.data.contentLength ?? 0;
           downloadedBytes = 0;
@@ -142,6 +148,14 @@ export function useAppUpdater(): AppUpdaterState {
           setStatus('installing');
         }
       });
+
+      setStatus('installing');
+      // Cleanly leave any active voice call before the Windows installer exits the app
+      if (onBeforeInstallRef.current) {
+        await onBeforeInstallRef.current().catch(() => undefined);
+      }
+
+      await update.install();
 
       const { relaunch } = await import('@tauri-apps/plugin-process');
       await relaunch();

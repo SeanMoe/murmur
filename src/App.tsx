@@ -1,5 +1,6 @@
 import {
   collection,
+  deleteDoc,
   doc,
   limit,
   onSnapshot,
@@ -19,7 +20,7 @@ import { SignInScreen } from './components/SignInScreen';
 import { VoiceSettingsModal } from './components/VoiceSettingsModal';
 import { useAppUpdater } from './hooks/useAppUpdater';
 import { FirebaseProvider, useAuth } from './hooks/useAuth';
-import { useDmUnreads } from './hooks/useDmUnreads';
+import { useUnreadCounts } from './hooks/useDmUnreads';
 import { useVoiceRoom } from './hooks/useVoiceRoom';
 import { VOICE_PEER_STALE_MS, type EmojiKey } from './lib/constants';
 import { db, handleFirestoreError, OperationType } from './lib/firebase';
@@ -65,7 +66,12 @@ function HearthWorkspace() {
   const [voiceSettingsOpen, setVoiceSettingsOpen] = useState(false);
   const [theme, setTheme] = useState<AppTheme>(() => loadTheme());
   const voice = useVoiceRoom(profile, voiceSettings);
-  const updater = useAppUpdater();
+  const handleBeforeInstallUpdate = useCallback(async () => {
+    if (voice.activeGroupId) {
+      await voice.leaveVoice();
+    }
+  }, [voice]);
+  const updater = useAppUpdater({ onBeforeInstall: handleBeforeInstallUpdate });
 
   const handleToggleTheme = useCallback(() => {
     setTheme((prev) => {
@@ -111,7 +117,8 @@ function HearthWorkspace() {
   const [messages, setMessages] = useState<MessageRecord[]>([]);
   const [reactions, setReactions] = useState<ReactionRecord[]>([]);
   const [loadingMessages, setLoadingMessages] = useState(false);
-  const [activeGroupVoicePeers, setActiveGroupVoicePeers] = useState<VoicePeerRecord[]>([]);
+  const [rawActiveGroupVoicePeers, setRawActiveGroupVoicePeers] = useState<VoicePeerRecord[]>([]);
+  const [voiceStaleTick, setVoiceStaleTick] = useState(0);
 
   const uid = user?.uid ?? null;
   const activeGroupId = activeView.kind === 'group' ? activeView.groupId : null;
@@ -179,7 +186,7 @@ function HearthWorkspace() {
       setActiveMemberDocs([]);
       setMessages([]);
       setReactions([]);
-      setActiveGroupVoicePeers([]);
+      setRawActiveGroupVoicePeers([]);
       setLoadingMessages(false);
       return;
     }
@@ -235,14 +242,7 @@ function HearthWorkspace() {
     const unsubVoicePeers = onSnapshot(
       query(collection(db, 'groups', activeGroupId, 'voicePeers'), limit(20)),
       (snap) => {
-        const now = Date.now();
-        const fresh = snap.docs
-          .map((d) => d.data() as VoicePeerRecord)
-          .filter((p) => {
-            const hbMs = p.heartbeatAt?.toMillis?.() ?? now;
-            return p.uid === uid || now - hbMs <= VOICE_PEER_STALE_MS;
-          });
-        setActiveGroupVoicePeers(fresh);
+        setRawActiveGroupVoicePeers(snap.docs.map((d) => d.data() as VoicePeerRecord));
       },
       (error) => {
         handleFirestoreError(error, OperationType.LIST, `groups/${activeGroupId}/voicePeers`);
@@ -331,13 +331,28 @@ function HearthWorkspace() {
     playVoiceTone('message', voiceSettings.outputVolume, voiceSettings.outputDeviceId);
   }, [voice.deafened, voiceSettings.outputVolume, voiceSettings.outputDeviceId]);
 
-  const { dmUnreadCounts, totalDmUnread, markDmRead } = useDmUnreads({
+  const {
+    unreadCounts: dmUnreadCounts,
+    totalUnread: totalDmUnread,
+    markRead: markDmRead,
+  } = useUnreadCounts({
     uid,
-    dmGroups,
+    groups: dmGroups,
     userGroupsLoaded,
     activeGroupId,
     activeMessages: messages,
+    storagePrefix: 'murmur_dm_read_v1_',
     onNewUnread: handleNewDmUnread,
+  });
+
+  // Group text chat unreads: silent number badge only (no sounds or window notifications)
+  const { unreadCounts: groupUnreadCounts, markRead: markGroupRead } = useUnreadCounts({
+    uid,
+    groups: namedGroups,
+    userGroupsLoaded,
+    activeGroupId,
+    activeMessages: messages,
+    storagePrefix: 'murmur_group_read_v1_',
   });
 
   useEffect(() => {
@@ -389,6 +404,34 @@ function HearthWorkspace() {
     const otherMember = activeGroupMembers.find((m) => m.uid !== uid);
     return otherMember?.displayName || activeGroupDoc.name;
   }, [activeGroupDoc, userGroups, profilesMap, activeGroupMembers, uid]);
+
+  // Periodically re-evaluate stale voice peers even when no new Firestore snapshots arrive
+  useEffect(() => {
+    if (rawActiveGroupVoicePeers.length === 0) return;
+    const timer = window.setInterval(() => {
+      setVoiceStaleTick((n) => n + 1);
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [rawActiveGroupVoicePeers.length]);
+
+  // If we view a group while NOT in voice and see our own orphaned presence doc, remove it
+  useEffect(() => {
+    if (!uid || !activeGroupId || voice.joining || voice.activeGroupId === activeGroupId) return;
+    const hasOrphanSelf = rawActiveGroupVoicePeers.some((p) => p.uid === uid);
+    if (!hasOrphanSelf) return;
+    void deleteDoc(doc(db, 'groups', activeGroupId, 'voicePeers', uid)).catch(() => undefined);
+  }, [uid, activeGroupId, voice.activeGroupId, voice.joining, rawActiveGroupVoicePeers]);
+
+  const activeGroupVoicePeers = useMemo(() => {
+    const now = Date.now();
+    const isConnectedHere = Boolean(activeGroupId && voice.activeGroupId === activeGroupId);
+    return rawActiveGroupVoicePeers.filter((p) => {
+      if (p.uid === uid) return isConnectedHere;
+      const hbMs = p.heartbeatAt?.toMillis?.() ?? now;
+      return now - hbMs <= VOICE_PEER_STALE_MS;
+    });
+    // voiceStaleTick forces periodic staleness pruning when no snapshots arrive
+  }, [rawActiveGroupVoicePeers, activeGroupId, voice.activeGroupId, uid, voiceStaleTick]);
 
   const voicePeersByGroup = useMemo(() => {
     const map: Record<string, VoicePeerRecord[]> = {};
@@ -572,6 +615,7 @@ function HearthWorkspace() {
         dms={dmGroups}
         profilesMap={profilesMap}
         pendingIncomingCount={pendingIncomingCount}
+        groupUnreadCounts={groupUnreadCounts}
         dmUnreadCounts={dmUnreadCounts}
         voiceActiveGroupId={voice.activeGroupId}
         voiceActiveGroupName={voice.activeGroupName}
@@ -597,6 +641,7 @@ function HearthWorkspace() {
           setCreateGroupInitialUid(friendUid);
           setCreateGroupOpen(true);
         }}
+        onMarkGroupRead={markGroupRead}
         onMarkDmRead={markDmRead}
         onSignOut={() => void handleSignOut()}
         theme={theme}

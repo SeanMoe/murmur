@@ -30,6 +30,31 @@ import {
   type VoiceSettings,
 } from '../types/voiceSettings';
 
+const VOICE_SESSION_STORAGE_PREFIX = 'murmur_active_voice_group_v1_';
+
+function saveActiveVoiceGroup(uid: string, groupId: string | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const key = `${VOICE_SESSION_STORAGE_PREFIX}${uid}`;
+    if (groupId) {
+      window.localStorage.setItem(key, groupId);
+    } else {
+      window.localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function loadActiveVoiceGroup(uid: string): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage.getItem(`${VOICE_SESSION_STORAGE_PREFIX}${uid}`);
+  } catch {
+    return null;
+  }
+}
+
 const ICE_SERVERS: RTCConfiguration = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
@@ -214,6 +239,16 @@ export function useVoiceRoom(
   useEffect(() => {
     profileRef.current = profile;
   }, [profile]);
+
+  // Clean up any orphaned voice presence left behind by a previous crash, force-close, or update
+  useEffect(() => {
+    const uid = profile?.uid;
+    if (!uid) return;
+    const leftoverGroupId = loadActiveVoiceGroup(uid);
+    if (!leftoverGroupId || activeGroupRef.current === leftoverGroupId) return;
+    saveActiveVoiceGroup(uid, null);
+    void deleteDoc(doc(db, 'groups', leftoverGroupId, 'voicePeers', uid)).catch(() => undefined);
+  }, [profile?.uid]);
 
   useEffect(() => {
     settingsRef.current = settings;
@@ -746,6 +781,8 @@ export function useVoiceRoom(
         await deleteDoc(doc(db, 'groups', groupId, 'voicePeers', me.uid));
       } catch (error) {
         console.warn('Could not clear voice presence on leave', error);
+      } finally {
+        saveActiveVoiceGroup(me.uid, null);
       }
     }
   }, [cleanupMediaAndConnections]);
@@ -871,9 +908,14 @@ export function useVoiceRoom(
       setDeafened(false);
       setElapsedSeconds(0);
 
+      const peerRef = doc(db, 'groups', groupId, 'voicePeers', me.uid);
       const peerPath = `groups/${groupId}/voicePeers/${me.uid}`;
       try {
-        await setDoc(doc(db, 'groups', groupId, 'voicePeers', me.uid), {
+        // Delete any stale presence doc left over from a crash or app restart so setDoc
+        // always evaluates Firestore's `allow create` rule instead of failing `allow update`
+        // on an immutable `joinedAt` timestamp.
+        await deleteDoc(peerRef).catch(() => undefined);
+        await setDoc(peerRef, {
           uid: me.uid,
           groupId,
           displayName: me.displayName.slice(0, SCHEMA_LIMITS.DISPLAY_NAME_MAX),
@@ -884,11 +926,15 @@ export function useVoiceRoom(
           joinedAt: serverTimestamp(),
           heartbeatAt: serverTimestamp(),
         });
+        saveActiveVoiceGroup(me.uid, groupId);
       } catch (error) {
         cleanupMediaAndConnections();
         activeGroupRef.current = null;
+        joinedAtMsRef.current = null;
         setActiveGroupId(null);
+        setActiveGroupName('');
         setJoining(false);
+        setVoiceError('Could not join voice room. Please try again.');
         handleFirestoreError(error, OperationType.CREATE, peerPath);
       }
 
@@ -1004,95 +1050,119 @@ export function useVoiceRoom(
     if (!activeGroupId || !profile?.uid) return;
     const groupId = activeGroupId;
     const myUid = profile.uid;
+    let latestRawPeers: VoicePeerRecord[] = [];
+    let lastRenderedSig = '';
+
+    const reconcilePeers = (fromSnapshot: boolean) => {
+      const now = Date.now();
+      const activePeers: VoicePeerRecord[] = [];
+      latestRawPeers.forEach((data) => {
+        const hbMs = data.heartbeatAt?.toMillis?.() ?? now;
+        if (data.uid === myUid || now - hbMs <= VOICE_PEER_STALE_MS) {
+          activePeers.push(data);
+        }
+      });
+
+      const nextSig = activePeers
+        .map((p) => `${p.uid}:${p.muted}:${p.deafened}:${p.displayName}:${p.photoURL}`)
+        .join('|');
+      if (fromSnapshot || nextSig !== lastRenderedSig) {
+        lastRenderedSig = nextSig;
+        setPeers(activePeers);
+      }
+
+      const activeUids = new Set(activePeers.map((p) => p.uid));
+
+      // Play subtle tones when other peers join or leave the active voice room
+      if (!peerSnapshotReadyRef.current) {
+        if (!fromSnapshot) return;
+        peerSnapshotReadyRef.current = true;
+        prevPeerUidsRef.current = activeUids;
+      } else {
+        let peerJoined = false;
+        let peerLeft = false;
+        activeUids.forEach((uid) => {
+          if (uid !== myUid && !prevPeerUidsRef.current.has(uid)) {
+            peerJoined = true;
+          }
+        });
+        prevPeerUidsRef.current.forEach((uid) => {
+          if (uid !== myUid && !activeUids.has(uid)) {
+            peerLeft = true;
+          }
+        });
+        prevPeerUidsRef.current = activeUids;
+
+        if (!deafenedRef.current) {
+          if (peerJoined) {
+            playVoiceTone(
+              'join',
+              settingsRef.current.outputVolume,
+              settingsRef.current.outputDeviceId,
+            );
+          } else if (peerLeft) {
+            playVoiceTone(
+              'leave',
+              settingsRef.current.outputVolume,
+              settingsRef.current.outputDeviceId,
+            );
+          }
+        }
+      }
+
+      Object.keys(peerConnectionsRef.current).forEach((remoteUid) => {
+        if (!activeUids.has(remoteUid)) {
+          closePeerConnection(remoteUid);
+        }
+      });
+
+      activePeers.forEach((peer) => {
+        if (peer.uid === myUid) return;
+        if (peerConnectionsRef.current[peer.uid]) return;
+        const entry = ensurePeerConnection(groupId, peer.uid);
+        if (myUid < peer.uid && !entry.makingOffer) {
+          entry.makingOffer = true;
+          void (async () => {
+            try {
+              const offer = await entry.pc.createOffer({ offerToReceiveAudio: true });
+              await entry.pc.setLocalDescription(offer);
+              await sendSignal(groupId, peer.uid, 'offer', {
+                sdpType: offer.type,
+                sdp: offer.sdp || '',
+              });
+            } catch (error) {
+              console.warn('Could not create WebRTC offer', error);
+            } finally {
+              entry.makingOffer = false;
+            }
+          })();
+        }
+      });
+    };
 
     const peersQuery = query(collection(db, 'groups', groupId, 'voicePeers'), limit(20));
     const unsubscribe = onSnapshot(
       peersQuery,
       (snapshot) => {
-        const now = Date.now();
-        const activePeers: VoicePeerRecord[] = [];
-        snapshot.docs.forEach((d) => {
-          const data = d.data() as VoicePeerRecord;
-          const hbMs = data.heartbeatAt?.toMillis?.() ?? now;
-          if (data.uid === myUid || now - hbMs <= VOICE_PEER_STALE_MS) {
-            activePeers.push(data);
-          }
-        });
-        setPeers(activePeers);
-
-        const activeUids = new Set(activePeers.map((p) => p.uid));
-
-        // Play subtle tones when other peers join or leave the active voice room
-        if (!peerSnapshotReadyRef.current) {
-          peerSnapshotReadyRef.current = true;
-          prevPeerUidsRef.current = activeUids;
-        } else {
-          let peerJoined = false;
-          let peerLeft = false;
-          activeUids.forEach((uid) => {
-            if (uid !== myUid && !prevPeerUidsRef.current.has(uid)) {
-              peerJoined = true;
-            }
-          });
-          prevPeerUidsRef.current.forEach((uid) => {
-            if (uid !== myUid && !activeUids.has(uid)) {
-              peerLeft = true;
-            }
-          });
-          prevPeerUidsRef.current = activeUids;
-
-          if (!deafenedRef.current) {
-            if (peerJoined) {
-              playVoiceTone(
-                'join',
-                settingsRef.current.outputVolume,
-                settingsRef.current.outputDeviceId,
-              );
-            } else if (peerLeft) {
-              playVoiceTone(
-                'leave',
-                settingsRef.current.outputVolume,
-                settingsRef.current.outputDeviceId,
-              );
-            }
-          }
-        }
-
-        Object.keys(peerConnectionsRef.current).forEach((remoteUid) => {
-          if (!activeUids.has(remoteUid)) {
-            closePeerConnection(remoteUid);
-          }
-        });
-
-        activePeers.forEach((peer) => {
-          if (peer.uid === myUid) return;
-          if (peerConnectionsRef.current[peer.uid]) return;
-          const entry = ensurePeerConnection(groupId, peer.uid);
-          if (myUid < peer.uid && !entry.makingOffer) {
-            entry.makingOffer = true;
-            void (async () => {
-              try {
-                const offer = await entry.pc.createOffer({ offerToReceiveAudio: true });
-                await entry.pc.setLocalDescription(offer);
-                await sendSignal(groupId, peer.uid, 'offer', {
-                  sdpType: offer.type,
-                  sdp: offer.sdp || '',
-                });
-              } catch (error) {
-                console.warn('Could not create WebRTC offer', error);
-              } finally {
-                entry.makingOffer = false;
-              }
-            })();
-          }
-        });
+        latestRawPeers = snapshot.docs.map((d) => d.data() as VoicePeerRecord);
+        reconcilePeers(true);
       },
       (error) => {
         handleFirestoreError(error, OperationType.LIST, `groups/${groupId}/voicePeers`);
       },
     );
 
-    return unsubscribe;
+    // Periodically re-check staleness so crashed peers age out even when no new snapshots arrive
+    const staleTimer = window.setInterval(() => {
+      if (latestRawPeers.length > 0) {
+        reconcilePeers(false);
+      }
+    }, 15_000);
+
+    return () => {
+      window.clearInterval(staleTimer);
+      unsubscribe();
+    };
   }, [activeGroupId, profile?.uid, closePeerConnection, ensurePeerConnection, sendSignal]);
 
   // Subscribe to incoming WebRTC signals addressed to current user

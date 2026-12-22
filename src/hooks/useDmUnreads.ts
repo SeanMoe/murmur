@@ -11,21 +11,26 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { db } from '../lib/firebase';
 import type { MessageRecord, UserGroupIndex } from '../types/hearth';
 
-const STORAGE_PREFIX = 'murmur_dm_read_v1_';
+const DEFAULT_STORAGE_PREFIX = 'murmur_dm_read_v1_';
 const UNREAD_QUERY_LIMIT = 25;
 const CHIME_THROTTLE_MS = 2000;
+const PLACEHOLDER_PREVIEWS = new Set([
+  'Direct chat ready',
+  'Voice room open · Say hello',
+  'Added to group',
+]);
 
 interface StoredReadState {
   initialized: boolean;
   readMap: Record<string, number>;
 }
 
-function loadStoredReadState(uid: string): StoredReadState {
+function loadStoredReadState(storagePrefix: string, uid: string): StoredReadState {
   if (typeof window === 'undefined') {
     return { initialized: false, readMap: {} };
   }
   try {
-    const raw = window.localStorage.getItem(`${STORAGE_PREFIX}${uid}`);
+    const raw = window.localStorage.getItem(`${storagePrefix}${uid}`);
     if (!raw) return { initialized: false, readMap: {} };
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== 'object') {
@@ -43,46 +48,48 @@ function loadStoredReadState(uid: string): StoredReadState {
   }
 }
 
-function saveReadMap(uid: string, readMap: Record<string, number>): void {
+function saveReadMap(storagePrefix: string, uid: string, readMap: Record<string, number>): void {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(`${STORAGE_PREFIX}${uid}`, JSON.stringify(readMap));
+    window.localStorage.setItem(`${storagePrefix}${uid}`, JSON.stringify(readMap));
   } catch {
     // Ignore storage quota / private mode errors
   }
 }
 
-interface UseDmUnreadsOptions {
+interface UseUnreadCountsOptions {
   uid: string | null;
-  dmGroups: UserGroupIndex[];
+  groups: UserGroupIndex[];
   userGroupsLoaded: boolean;
   activeGroupId: string | null;
   activeMessages: MessageRecord[];
+  storagePrefix?: string;
   onNewUnread?: () => void;
 }
 
-export interface DmUnreadsState {
-  dmUnreadCounts: Record<string, number>;
-  totalDmUnread: number;
-  markDmRead: (groupId: string) => void;
+export interface UnreadCountsState {
+  unreadCounts: Record<string, number>;
+  totalUnread: number;
+  markRead: (groupId: string) => void;
 }
 
 /**
- * Tracks per-DM unread message counts using server-anchored read watermarks
- * persisted in localStorage. Performs zero Firestore reads for already-read DMs,
- * and queries only DMs whose `lastActivityAt` exceeds the user's watermark.
+ * Tracks per-conversation unread message counts using server-anchored read watermarks
+ * persisted in localStorage. Performs zero Firestore reads for already-read chats,
+ * and queries only chats whose `lastActivityAt` exceeds the user's watermark.
  */
-export function useDmUnreads({
+export function useUnreadCounts({
   uid,
-  dmGroups,
+  groups,
   userGroupsLoaded,
   activeGroupId,
   activeMessages,
+  storagePrefix = DEFAULT_STORAGE_PREFIX,
   onNewUnread,
-}: UseDmUnreadsOptions): DmUnreadsState {
+}: UseUnreadCountsOptions): UnreadCountsState {
   const [readMap, setReadMap] = useState<Record<string, number>>({});
   const [initialized, setInitialized] = useState(false);
-  const [dmUnreadCounts, setDmUnreadCounts] = useState<Record<string, number>>({});
+  const [unreadCounts, setUnreadCounts] = useState<Record<string, number>>({});
   const [isPageVisible, setIsPageVisible] = useState<boolean>(() =>
     typeof document === 'undefined' ? true : !document.hidden,
   );
@@ -99,8 +106,8 @@ export function useDmUnreads({
   }, [onNewUnread]);
 
   useEffect(() => {
-    unreadCountsRef.current = dmUnreadCounts;
-  }, [dmUnreadCounts]);
+    unreadCountsRef.current = unreadCounts;
+  }, [unreadCounts]);
 
   // Track window/tab visibility so minimized windows still accrue unread indicators
   useEffect(() => {
@@ -117,7 +124,7 @@ export function useDmUnreads({
     queriedSignatureRef.current = {};
     unreadCountsRef.current = {};
     initialScanDoneRef.current = false;
-    setDmUnreadCounts({});
+    setUnreadCounts({});
 
     if (!uid) {
       setReadMap({});
@@ -125,24 +132,24 @@ export function useDmUnreads({
       return;
     }
 
-    const stored = loadStoredReadState(uid);
+    const stored = loadStoredReadState(storagePrefix, uid);
     setReadMap(stored.readMap);
     setInitialized(stored.initialized);
-  }, [uid]);
+  }, [uid, storagePrefix]);
 
-  // First-run seeding: mark all existing DMs as read so old conversations don't show stale badges
+  // First-run seeding: mark existing chats as read so old conversations don't show stale badges
   useEffect(() => {
     if (!uid || !userGroupsLoaded || initialized) return;
 
     const seeded: Record<string, number> = {};
-    for (const dm of dmGroups) {
-      seeded[dm.groupId] = dm.lastActivityAt?.toMillis?.() ?? 1;
+    for (const g of groups) {
+      seeded[g.groupId] = g.lastActivityAt?.toMillis?.() ?? 1;
     }
-    saveReadMap(uid, seeded);
+    saveReadMap(storagePrefix, uid, seeded);
     setReadMap(seeded);
     setInitialized(true);
     initialScanDoneRef.current = true;
-  }, [uid, userGroupsLoaded, initialized, dmGroups]);
+  }, [uid, storagePrefix, userGroupsLoaded, initialized, groups]);
 
   const updateReadWatermark = useCallback(
     (groupId: string, watermarkMs: number) => {
@@ -152,24 +159,24 @@ export function useDmUnreads({
         const nextVal = Math.max(current, watermarkMs);
         if (nextVal === current && groupId in prev) return prev;
         const next = { ...prev, [groupId]: nextVal };
-        saveReadMap(uid, next);
+        saveReadMap(storagePrefix, uid, next);
         return next;
       });
-      setDmUnreadCounts((prev) => {
+      setUnreadCounts((prev) => {
         if (!prev[groupId]) return prev;
         const next = { ...prev };
         delete next[groupId];
         return next;
       });
     },
-    [uid],
+    [uid, storagePrefix],
   );
 
   // Explicit helper for "Mark as read" context action or immediate click feedback
-  const markDmRead = useCallback(
+  const markRead = useCallback(
     (groupId: string) => {
-      const dm = dmGroups.find((d) => d.groupId === groupId);
-      const activityMs = dm?.lastActivityAt?.toMillis?.() ?? 0;
+      const target = groups.find((g) => g.groupId === groupId);
+      const activityMs = target?.lastActivityAt?.toMillis?.() ?? 0;
       let latestMsgMs = 0;
       for (const m of activeMessages) {
         if (m.groupId === groupId) {
@@ -180,16 +187,16 @@ export function useDmUnreads({
       const watermark = Math.max(activityMs, latestMsgMs, 1);
       updateReadWatermark(groupId, watermark);
     },
-    [dmGroups, activeMessages, updateReadWatermark],
+    [groups, activeMessages, updateReadWatermark],
   );
 
-  // Keep the currently visible open DM marked as read as messages arrive
+  // Keep the currently visible open chat marked as read as messages arrive
   useEffect(() => {
     if (!uid || !initialized || !activeGroupId || !isPageVisible) return;
-    const activeDm = dmGroups.find((d) => d.groupId === activeGroupId);
-    if (!activeDm) return;
+    const activeEntry = groups.find((g) => g.groupId === activeGroupId);
+    if (!activeEntry) return;
 
-    const activityMs = activeDm.lastActivityAt?.toMillis?.() ?? 0;
+    const activityMs = activeEntry.lastActivityAt?.toMillis?.() ?? 0;
     let latestMsgMs = 0;
     for (const m of activeMessages) {
       if (m.groupId === activeGroupId) {
@@ -199,21 +206,21 @@ export function useDmUnreads({
     }
     const watermark = Math.max(activityMs, latestMsgMs, 1);
     updateReadWatermark(activeGroupId, watermark);
-  }, [uid, initialized, activeGroupId, isPageVisible, dmGroups, activeMessages, updateReadWatermark]);
+  }, [uid, initialized, activeGroupId, isPageVisible, groups, activeMessages, updateReadWatermark]);
 
-  // Query unread counts only for non-active (or hidden) DMs whose activity passed their watermark
+  // Query unread counts only for non-active (or hidden) chats whose activity passed their watermark
   useEffect(() => {
     if (!uid || !userGroupsLoaded || !initialized) return;
 
     let cancelled = false;
-    const dmIdSet = new Set(dmGroups.map((d) => d.groupId));
+    const groupIdSet = new Set(groups.map((g) => g.groupId));
 
-    // Prune any removed DMs from unread counts
-    setDmUnreadCounts((prev) => {
+    // Prune any removed chats from unread counts
+    setUnreadCounts((prev) => {
       let changed = false;
       const next: Record<string, number> = {};
       for (const [id, count] of Object.entries(prev)) {
-        if (dmIdSet.has(id) && count > 0) {
+        if (groupIdSet.has(id) && count > 0) {
           next[id] = count;
         } else {
           changed = true;
@@ -224,22 +231,22 @@ export function useDmUnreads({
 
     const pendingQueries: Promise<void>[] = [];
 
-    for (const dm of dmGroups) {
-      const isViewingNow = activeGroupId === dm.groupId && isPageVisible;
-      const activityMs = dm.lastActivityAt?.toMillis?.() ?? 0;
-      const lastReadMs = readMap[dm.groupId] ?? 0;
+    for (const g of groups) {
+      const isViewingNow = activeGroupId === g.groupId && isPageVisible;
+      const activityMs = g.lastActivityAt?.toMillis?.() ?? 0;
+      const lastReadMs = readMap[g.groupId] ?? 0;
 
       if (
         isViewingNow ||
         activityMs <= 0 ||
         activityMs <= lastReadMs ||
-        dm.lastMessagePreview === 'Direct chat ready'
+        PLACEHOLDER_PREVIEWS.has(g.lastMessagePreview)
       ) {
-        if (unreadCountsRef.current[dm.groupId]) {
-          setDmUnreadCounts((prev) => {
-            if (!prev[dm.groupId]) return prev;
+        if (unreadCountsRef.current[g.groupId]) {
+          setUnreadCounts((prev) => {
+            if (!prev[g.groupId]) return prev;
             const next = { ...prev };
-            delete next[dm.groupId];
+            delete next[g.groupId];
             return next;
           });
         }
@@ -247,13 +254,13 @@ export function useDmUnreads({
       }
 
       const signature = `${activityMs}:${lastReadMs}`;
-      if (queriedSignatureRef.current[dm.groupId] === signature) {
+      if (queriedSignatureRef.current[g.groupId] === signature) {
         continue;
       }
-      queriedSignatureRef.current[dm.groupId] = signature;
+      queriedSignatureRef.current[g.groupId] = signature;
 
       const q = query(
-        collection(db, 'groups', dm.groupId, 'messages'),
+        collection(db, 'groups', g.groupId, 'messages'),
         where('createdAt', '>', Timestamp.fromMillis(lastReadMs)),
         orderBy('createdAt', 'asc'),
         limit(UNREAD_QUERY_LIMIT),
@@ -271,29 +278,29 @@ export function useDmUnreads({
           }
 
           if (unread === 0) {
-            // Only our own messages arrived after the watermark — advance it locally
-            updateReadWatermark(dm.groupId, activityMs);
+            // Only our own messages (or metadata changes like rename) arrived — advance watermark
+            updateReadWatermark(g.groupId, activityMs);
             return;
           }
 
-          const prevCount = unreadCountsRef.current[dm.groupId] ?? 0;
-          setDmUnreadCounts((prev) => {
-            if (prev[dm.groupId] === unread) return prev;
-            return { ...prev, [dm.groupId]: unread };
+          const prevCount = unreadCountsRef.current[g.groupId] ?? 0;
+          setUnreadCounts((prev) => {
+            if (prev[g.groupId] === unread) return prev;
+            return { ...prev, [g.groupId]: unread };
           });
 
-          if (initialScanDoneRef.current && unread > prevCount) {
+          if (initialScanDoneRef.current && unread > prevCount && onNewUnreadRef.current) {
             const now = Date.now();
             if (now - lastChimeAtRef.current >= CHIME_THROTTLE_MS) {
               lastChimeAtRef.current = now;
-              onNewUnreadRef.current?.();
+              onNewUnreadRef.current();
             }
           }
         })
         .catch(() => {
           // Allow retry on next snapshot if offline/transient error
-          if (queriedSignatureRef.current[dm.groupId] === signature) {
-            delete queriedSignatureRef.current[dm.groupId];
+          if (queriedSignatureRef.current[g.groupId] === signature) {
+            delete queriedSignatureRef.current[g.groupId];
           }
         });
 
@@ -311,16 +318,16 @@ export function useDmUnreads({
     return () => {
       cancelled = true;
     };
-  }, [uid, userGroupsLoaded, initialized, dmGroups, readMap, activeGroupId, isPageVisible, updateReadWatermark]);
+  }, [uid, userGroupsLoaded, initialized, groups, readMap, activeGroupId, isPageVisible, updateReadWatermark]);
 
-  const totalDmUnread = useMemo(
-    () => Object.values(dmUnreadCounts).reduce((sum, n) => sum + n, 0),
-    [dmUnreadCounts],
+  const totalUnread = useMemo(
+    () => Object.values(unreadCounts).reduce((sum, n) => sum + n, 0),
+    [unreadCounts],
   );
 
   return {
-    dmUnreadCounts,
-    totalDmUnread,
-    markDmRead,
+    unreadCounts,
+    totalUnread,
+    markRead,
   };
 }
