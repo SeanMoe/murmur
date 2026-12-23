@@ -52,21 +52,23 @@ service cloud.firestore {
     // ---- Entity Validation Blueprints (strict key + type + size checks) ----
     function isValidProfile(data) {
       return data.keys().hasAll(['uid', 'displayName', 'photoURL', 'friendCode', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'displayName', 'photoURL', 'friendCode', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'photoURL', 'friendCode', 'e2eePublicKey', 'createdAt', 'updatedAt'])
         && isValidId(data.uid)
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 50
         && data.photoURL is string && data.photoURL.size() <= 500
         && isValidFriendCode(data.friendCode)
+        && (!('e2eePublicKey' in data) || (data.e2eePublicKey is string && data.e2eePublicKey.size() <= 300))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidUserPrivate(data) {
       return data.keys().hasAll(['uid', 'email', 'friendCode', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'email', 'friendCode', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'friendCode', 'e2eeKeyBackup', 'createdAt', 'updatedAt'])
         && isValidId(data.uid)
         && data.email is string && data.email.size() <= 254
         && isValidFriendCode(data.friendCode)
+        && (!('e2eeKeyBackup' in data) || (data.e2eeKeyBackup is string && data.e2eeKeyBackup.size() <= 1600))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -113,10 +115,11 @@ service cloud.firestore {
 
     function isValidGroupMember(data) {
       return data.keys().hasAll(['uid', 'groupId', 'addedBy', 'joinedAt'])
-        && data.keys().hasOnly(['uid', 'groupId', 'addedBy', 'joinedAt'])
+        && data.keys().hasOnly(['uid', 'groupId', 'addedBy', 'wrappedKey', 'joinedAt'])
         && isValidId(data.uid)
         && isValidId(data.groupId)
         && isValidId(data.addedBy)
+        && (!('wrappedKey' in data) || (data.wrappedKey is string && data.wrappedKey.size() <= 600))
         && data.joinedAt is timestamp;
     }
 
@@ -128,7 +131,7 @@ service cloud.firestore {
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 48
         && data.isDm is bool
         && data.otherUid is string && data.otherUid.size() <= 128
-        && data.lastMessagePreview is string && data.lastMessagePreview.size() <= 160
+        && data.lastMessagePreview is string && data.lastMessagePreview.size() <= 400
         && data.joinedAt is timestamp
         && data.lastActivityAt is timestamp;
     }
@@ -141,7 +144,7 @@ service cloud.firestore {
         && isValidId(data.authorId)
         && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 50
         && data.authorPhoto is string && data.authorPhoto.size() <= 500
-        && data.body is string && data.body.size() >= 1 && data.body.size() <= 2000
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 12000
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -206,7 +209,7 @@ service cloud.firestore {
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'e2eePublicKey', 'updatedAt']);
       allow delete: if false;
     }
 
@@ -229,7 +232,7 @@ service cloud.firestore {
         && incoming().friendCode == existing().friendCode
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'e2eeKeyBackup', 'updatedAt']);
       allow delete: if false;
     }
 
@@ -368,7 +371,16 @@ service cloud.firestore {
               && areFriends(request.auth.uid, memberUid)
             )
           );
-        allow update: if false;
+        allow update: if isSignedIn()
+          && isValidId(groupId)
+          && isValidId(memberUid)
+          && isValidGroupMember(incoming())
+          && isGroupMember(groupId)
+          && incoming().uid == existing().uid
+          && incoming().groupId == existing().groupId
+          && incoming().addedBy == existing().addedBy
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['wrappedKey']);
         allow delete: if isSignedIn() && isValidId(groupId) && isValidId(memberUid) && memberUid == request.auth.uid;
       }
 
@@ -419,7 +431,16 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && isGroupMember(groupId)
           && exists(/databases/$(database)/documents/groups/$(groupId)/messages/$(incoming().messageId));
-        allow update: if false;
+        allow update: if isSignedIn()
+          && isValidId(groupId)
+          && isValidId(memberUid)
+          && isValidGroupMember(incoming())
+          && isGroupMember(groupId)
+          && incoming().uid == existing().uid
+          && incoming().groupId == existing().groupId
+          && incoming().addedBy == existing().addedBy
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['wrappedKey']);
         allow delete: if isSignedIn()
           && isValidId(groupId)
           && isValidPairId(reactionId)
@@ -475,7 +496,16 @@ service cloud.firestore {
           && incoming().toUid != request.auth.uid
           && incoming().createdAt == request.time
           && isGroupMember(groupId);
-        allow update: if false;
+        allow update: if isSignedIn()
+          && isValidId(groupId)
+          && isValidId(memberUid)
+          && isValidGroupMember(incoming())
+          && isGroupMember(groupId)
+          && incoming().uid == existing().uid
+          && incoming().groupId == existing().groupId
+          && incoming().addedBy == existing().addedBy
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['wrappedKey']);
         allow delete: if isSignedIn()
           && isValidId(groupId)
           && isValidId(signalId)

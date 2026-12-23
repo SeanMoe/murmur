@@ -4,6 +4,7 @@ import {
   HeadphoneOff,
   Headphones,
   Loader2,
+  Lock,
   LogOut,
   Menu,
   Mic,
@@ -66,6 +67,7 @@ interface GroupChatViewProps {
   messages: MessageRecord[];
   reactions: ReactionRecord[];
   loadingMessages: boolean;
+  isEncrypted?: boolean;
   voicePeers: VoicePeerRecord[];
   voiceSpeakingMap: Record<string, boolean>;
   isInThisVoiceRoom: boolean;
@@ -139,6 +141,7 @@ export function GroupChatView({
   messages,
   reactions,
   loadingMessages,
+  isEncrypted = false,
   voicePeers,
   voiceSpeakingMap,
   isInThisVoiceRoom,
@@ -425,6 +428,16 @@ export function GroupChatView({
                   <span className="hidden items-center gap-2 text-xs text-[#76716A] sm:inline-flex whitespace-nowrap shrink-0">
                     <span aria-hidden="true">·</span>
                     <span className="font-mono tabular-nums">{memberCountLabel}</span>
+                  </span>
+                )}
+
+                {isEncrypted && (
+                  <span
+                    className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#6E9E87]/12 px-2 py-0.5 text-[11px] font-medium text-[#8EC2A8]"
+                    title="Messages in this chat are end-to-end encrypted with your PIN"
+                  >
+                    <Lock className="h-3 w-3" aria-hidden="true" />
+                    <span className="hidden md:inline">Encrypted</span>
                   </span>
                 )}
               </div>

@@ -230,7 +230,7 @@ export function FriendsView({
                     type="text"
                     value={codeInput}
                     onChange={(e) => setCodeInput(e.target.value.toUpperCase())}
-                    placeholder="e.g. ALEX-4K9M"
+                    placeholder="e.g. K7NP-4M9W"
                     aria-label="Friend code"
                     className="h-11 flex-1 rounded-lg border border-[rgba(255,248,240,0.1)] bg-[#1E1C1A] px-3.5 font-mono text-sm uppercase tracking-wider text-[#EAE6E1] placeholder-[#76716A] outline-none transition-colors focus:border-[#7B8FA1]"
                   />

@@ -1,8 +1,9 @@
-import { Mic, RotateCcw, X } from 'lucide-react';
+import { KeyRound, Mic, Palette, RotateCcw, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import pkg from '../../package.json';
 import type { AppUpdaterState } from '../hooks/useAppUpdater';
 import { getNativePttStatus, isTauriDesktop, setNativePttBinding } from '../lib/tauri';
+import { APP_THEMES, type AppTheme } from '../lib/theme';
 import {
   buildPttBinding,
   DEFAULT_VOICE_SETTINGS,
@@ -19,6 +20,10 @@ interface VoiceSettingsModalProps {
   isInVoice: boolean;
   liveMicLevel: number;
   updater?: AppUpdaterState;
+  theme: AppTheme;
+  onChangeTheme: (theme: AppTheme) => void;
+  e2eeReady?: boolean;
+  onOpenChangePin?: () => void;
   onChange: (next: VoiceSettings) => void;
   onClose: () => void;
 }
@@ -28,6 +33,10 @@ export function VoiceSettingsModal({
   isInVoice,
   liveMicLevel,
   updater,
+  theme,
+  onChangeTheme,
+  e2eeReady = false,
+  onOpenChangePin,
   onChange,
   onClose,
 }: VoiceSettingsModalProps) {
@@ -604,6 +613,60 @@ export function VoiceSettingsModal({
               </div>
             </div>
           </section>
+
+          {/* Appearance: Color Theme Dropdown */}
+          <section className="space-y-3 border-t border-[rgba(255,248,240,0.08)] pt-5">
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <label
+                  htmlFor="app-color-theme"
+                  className="inline-flex items-center gap-1.5 text-sm text-[#EAE6E1]"
+                >
+                  <Palette className="h-3.5 w-3.5 text-[#7B8FA1]" />
+                  <span>Color theme</span>
+                </label>
+                <div className="text-xs text-[#76716A]">
+                  {APP_THEMES.find((t) => t.id === theme)?.description}
+                </div>
+              </div>
+              <select
+                id="app-color-theme"
+                value={theme}
+                onChange={(e) => onChangeTheme(e.target.value as AppTheme)}
+                className="h-9 shrink-0 rounded-lg border border-[rgba(255,248,240,0.1)] bg-[#161514] px-3 text-xs font-medium text-[#EAE6E1] outline-none transition-colors focus:border-[#7B8FA1]"
+              >
+                {APP_THEMES.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </section>
+
+          {e2eeReady && onOpenChangePin && (
+            <section className="space-y-3 border-t border-[rgba(255,248,240,0.08)] pt-5">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-sm text-[#EAE6E1]">Message encryption PIN</div>
+                  <div className="text-xs text-[#76716A]">
+                    Protects your end-to-end encrypted key backup across devices
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenChangePin();
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#262422] px-3 py-1.5 text-xs font-medium text-[#EAE6E1] transition-colors hover:bg-[#2D2A27]"
+                >
+                  <KeyRound className="h-3.5 w-3.5 text-[#8EC2A8]" />
+                  <span>Change PIN</span>
+                </button>
+              </div>
+            </section>
+          )}
         </div>
 
         {/* Footer */}

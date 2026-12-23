@@ -49,15 +49,9 @@ export function normalizeFriendCode(raw: string): string {
   return raw.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
 }
 
-export function generateFriendCode(displayName: string): string {
-  const prefix =
-    displayName
-      .toUpperCase()
-      .replace(/[^A-Z0-9]/g, '')
-      .slice(0, 4) || 'MRMR';
-  const safePrefix = prefix.length >= 2 ? prefix : 'MRMR';
+export function generateFriendCode(): string {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  const bytes = new Uint8Array(4);
+  const bytes = new Uint8Array(8);
   if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
     crypto.getRandomValues(bytes);
   } else {
@@ -65,11 +59,13 @@ export function generateFriendCode(displayName: string): string {
       bytes[i] = Math.floor(Math.random() * 256);
     }
   }
-  let suffix = '';
+  let partA = '';
+  let partB = '';
   for (let i = 0; i < 4; i += 1) {
-    suffix += alphabet[bytes[i] % alphabet.length];
+    partA += alphabet[bytes[i] % alphabet.length];
+    partB += alphabet[bytes[i + 4] % alphabet.length];
   }
-  return `${safePrefix}-${suffix}`;
+  return `${partA}-${partB}`;
 }
 
 export function createSafeId(prefix = 'id'): string {

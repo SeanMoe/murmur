@@ -9,7 +9,6 @@ import {
   MessageSquare,
   Mic,
   MicOff,
-  Palette,
   Pencil,
   PhoneOff,
   Plus,
@@ -21,7 +20,6 @@ import {
 } from 'lucide-react';
 import { useState } from 'react';
 import { formatVoiceDuration } from '../lib/constants';
-import type { AppTheme } from '../lib/theme';
 import type { AppUpdaterState } from '../hooks/useAppUpdater';
 import type { ActiveView, UserGroupIndex, UserProfile, VoicePeerRecord } from '../types/hearth';
 import { Avatar } from './Avatar';
@@ -61,8 +59,6 @@ interface SidebarProps {
   onMarkGroupRead: (groupId: string) => void;
   onMarkDmRead: (groupId: string) => void;
   onSignOut: () => void;
-  theme: AppTheme;
-  onToggleTheme: () => void;
   updater?: AppUpdaterState;
   mobileOpen: boolean;
   onCloseMobile: () => void;
@@ -102,8 +98,6 @@ export function Sidebar({
   onMarkGroupRead,
   onMarkDmRead,
   onSignOut,
-  theme,
-  onToggleTheme,
   updater,
   mobileOpen,
   onCloseMobile,
@@ -156,16 +150,6 @@ export function Sidebar({
           )}
         </div>
         <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={onToggleTheme}
-            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-[#9E9890] transition-colors hover:bg-[#262422] hover:text-[#EAE6E1]"
-            aria-label={`Switch color scheme (current: ${theme === 'midnight' ? 'Midnight' : 'Hearth'})`}
-            title={`Color scheme: ${theme === 'midnight' ? 'Midnight' : 'Hearth'} — click to switch`}
-          >
-            <Palette className="h-3.5 w-3.5 shrink-0" />
-            <span>{theme === 'midnight' ? 'Midnight' : 'Hearth'}</span>
-          </button>
           <button
             type="button"
             onClick={onCloseMobile}
@@ -712,14 +696,9 @@ export function Sidebar({
               onSelect: () => void handleCopyCode(),
             },
             {
-              label: 'Voice settings',
+              label: 'Voice & app settings',
               icon: <SlidersHorizontal className="h-3.5 w-3.5" />,
               onSelect: onOpenVoiceSettings,
-            },
-            {
-              label: `Switch to ${theme === 'midnight' ? 'Hearth' : 'Midnight'} theme`,
-              icon: <Palette className="h-3.5 w-3.5" />,
-              onSelect: onToggleTheme,
             },
             { type: 'separator' },
             {

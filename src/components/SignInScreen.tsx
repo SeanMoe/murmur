@@ -3,7 +3,7 @@ import { useState, type FormEvent } from 'react';
 import type { AppUpdaterState } from '../hooks/useAppUpdater';
 import { useAuth } from '../hooks/useAuth';
 import { isTauriDesktop } from '../lib/tauri';
-import type { AppTheme } from '../lib/theme';
+import { getThemeLabel, type AppTheme } from '../lib/theme';
 
 const BACKDROP_URL = '/src/assets/images/signin_ambient_backdrop_1797795196083.jpg';
 
@@ -92,7 +92,7 @@ export function SignInScreen({ theme, onToggleTheme, updater }: SignInScreenProp
               title="Switch color scheme"
             >
               <Palette className="h-3.5 w-3.5" />
-              <span>{theme === 'midnight' ? 'Midnight' : 'Hearth'}</span>
+              <span>{getThemeLabel(theme)}</span>
             </button>
           </div>
         </header>

@@ -6,6 +6,7 @@ export interface UserProfile {
   displayName: string;
   photoURL: string;
   friendCode: string;
+  e2eePublicKey?: string;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
@@ -35,6 +36,7 @@ export interface GroupMemberRecord {
   uid: string;
   groupId: string;
   addedBy: string;
+  wrappedKey?: string;
   joinedAt?: Timestamp | null;
 }
 

@@ -11,6 +11,7 @@ import {
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ContextMenuProvider } from './components/ContextMenu';
 import { CreateGroupModal } from './components/CreateGroupModal';
+import { E2eePinModal } from './components/E2eePinModal';
 import { EditProfileModal } from './components/EditProfileModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FriendsView } from './components/FriendsView';
@@ -21,10 +22,17 @@ import { VoiceSettingsModal } from './components/VoiceSettingsModal';
 import { useAppUpdater } from './hooks/useAppUpdater';
 import { FirebaseProvider, useAuth } from './hooks/useAuth';
 import { useUnreadCounts } from './hooks/useDmUnreads';
+import { useE2ee } from './hooks/useE2ee';
 import { useVoiceRoom } from './hooks/useVoiceRoom';
 import { VOICE_PEER_STALE_MS, type EmojiKey } from './lib/constants';
+import {
+  clearLocalIdentityKey,
+  decryptMessageBody,
+  decryptPreviewText,
+  isEncryptedText,
+} from './lib/e2ee';
 import { db, handleFirestoreError, OperationType } from './lib/firebase';
-import { loadTheme, saveTheme, type AppTheme } from './lib/theme';
+import { getNextTheme, loadTheme, saveTheme, type AppTheme } from './lib/theme';
 import { playVoiceTone } from './lib/voiceTones';
 import {
   acceptFriendRequest,
@@ -73,9 +81,14 @@ function HearthWorkspace() {
   }, [voice]);
   const updater = useAppUpdater({ onBeforeInstall: handleBeforeInstallUpdate });
 
-  const handleToggleTheme = useCallback(() => {
+  const handleSelectTheme = useCallback((next: AppTheme) => {
+    setTheme(next);
+    saveTheme(next);
+  }, []);
+
+  const handleCycleTheme = useCallback(() => {
     setTheme((prev) => {
-      const next: AppTheme = prev === 'hearth' ? 'midnight' : 'hearth';
+      const next = getNextTheme(prev);
       saveTheme(next);
       return next;
     });
@@ -92,6 +105,7 @@ function HearthWorkspace() {
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
   const [createGroupInitialUid, setCreateGroupInitialUid] = useState<string | null>(null);
   const [editProfileOpen, setEditProfileOpen] = useState(false);
+  const [changePinOpen, setChangePinOpen] = useState(false);
   const [pendingRenameGroupId, setPendingRenameGroupId] = useState<string | null>(null);
   const [leaveConfirmTarget, setLeaveConfirmTarget] = useState<{
     groupId: string;
@@ -122,6 +136,142 @@ function HearthWorkspace() {
 
   const uid = user?.uid ?? null;
   const activeGroupId = activeView.kind === 'group' ? activeView.groupId : null;
+  const e2ee = useE2ee(uid, profile);
+  const [decryptedMessages, setDecryptedMessages] = useState<MessageRecord[]>([]);
+  const [decryptedPreviews, setDecryptedPreviews] = useState<Record<string, string>>({});
+
+  // Sync and self-heal E2EE keys for the active group whenever members/profiles/identity update
+  useEffect(() => {
+    if (e2ee.status !== 'ready' || !activeGroupId || activeMemberDocs.length === 0) return;
+    void e2ee.syncActiveGroupKeys(activeGroupId, activeMemberDocs, profilesMap);
+  }, [e2ee.status, e2ee.identity, e2ee.syncActiveGroupKeys, activeGroupId, activeMemberDocs, profilesMap]);
+
+  // If any active group member lacks a wrappedKey and we haven't seen their e2eePublicKey yet, refresh their profile
+  useEffect(() => {
+    if (e2ee.status !== 'ready' || !uid || !activeGroupId || activeMemberDocs.length === 0) return;
+    const stalePubUids = activeMemberDocs
+      .filter((m) => m.uid !== uid && !m.wrappedKey && !profilesMap[m.uid]?.e2eePublicKey)
+      .map((m) => m.uid);
+    if (stalePubUids.length === 0) return;
+    let cancelled = false;
+    void fetchProfilesMap(stalePubUids).then((loaded) => {
+      if (!cancelled && Object.keys(loaded).length > 0) {
+        setProfilesMap((prev) => ({ ...prev, ...loaded }));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [e2ee.status, uid, activeGroupId, activeMemberDocs]);
+
+  // Decrypt active group messages locally
+  useEffect(() => {
+    if (!activeGroupId || messages.length === 0) {
+      setDecryptedMessages([]);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      const hasEncrypted = messages.some((m) => isEncryptedText(m.body));
+      if (!hasEncrypted) {
+        if (!cancelled) setDecryptedMessages(messages);
+        return;
+      }
+
+      const myMemberDoc = activeMemberDocs.find((m) => m.uid === uid);
+      const groupKey =
+        e2ee.getCachedGroupKey(activeGroupId) ||
+        (e2ee.status === 'ready'
+          ? await e2ee.resolveGroupKey(activeGroupId, myMemberDoc?.wrappedKey)
+          : null);
+
+      const resolved = await Promise.all(
+        messages.map(async (m) => {
+          if (!isEncryptedText(m.body)) return m;
+          if (!groupKey) {
+            return {
+              ...m,
+              body:
+                e2ee.status === 'ready'
+                  ? '🔒 Waiting for encryption key from group…'
+                  : '🔒 Enter your PIN to decrypt messages',
+            };
+          }
+          try {
+            const plain = await decryptMessageBody(m.body, groupKey, activeGroupId, m.id);
+            return { ...m, body: plain };
+          } catch {
+            return { ...m, body: '🔒 Unable to decrypt message' };
+          }
+        }),
+      );
+      if (!cancelled) setDecryptedMessages(resolved);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeGroupId,
+    messages,
+    activeMemberDocs,
+    uid,
+    e2ee.status,
+    e2ee.groupKeyVersion,
+    e2ee.getCachedGroupKey,
+    e2ee.resolveGroupKey,
+  ]);
+
+  // Decrypt sidebar lastMessagePreview entries
+  useEffect(() => {
+    if (userGroups.length === 0) {
+      setDecryptedPreviews({});
+      return;
+    }
+    const encryptedGroups = userGroups.filter((g) => isEncryptedText(g.lastMessagePreview));
+    if (encryptedGroups.length === 0) {
+      setDecryptedPreviews({});
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      const updates: Record<string, string> = {};
+      await Promise.all(
+        encryptedGroups.map(async (g) => {
+          if (e2ee.status !== 'ready') {
+            updates[g.groupId] = 'Encrypted message';
+            return;
+          }
+          const key =
+            e2ee.getCachedGroupKey(g.groupId) || (await e2ee.resolveGroupKey(g.groupId));
+          if (!key) {
+            updates[g.groupId] = 'Encrypted message';
+            return;
+          }
+          try {
+            updates[g.groupId] = await decryptPreviewText(g.lastMessagePreview, key, g.groupId);
+          } catch {
+            updates[g.groupId] = 'Encrypted message';
+          }
+        }),
+      );
+      if (!cancelled) setDecryptedPreviews(updates);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [userGroups, e2ee.status, e2ee.groupKeyVersion, e2ee.getCachedGroupKey, e2ee.resolveGroupKey]);
+
+  const displayUserGroups = useMemo(
+    () =>
+      userGroups.map((g) => {
+        if (!isEncryptedText(g.lastMessagePreview)) return g;
+        return {
+          ...g,
+          lastMessagePreview: decryptedPreviews[g.groupId] || 'Encrypted message',
+        };
+      }),
+    [userGroups, decryptedPreviews],
+  );
 
   // Keep own profile in profilesMap
   useEffect(() => {
@@ -287,6 +437,7 @@ function HearthWorkspace() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (leaveConfirmTarget) setLeaveConfirmTarget(null);
+        else if (changePinOpen) setChangePinOpen(false);
         else if (voiceSettingsOpen) setVoiceSettingsOpen(false);
         else if (createGroupOpen) setCreateGroupOpen(false);
         else if (editProfileOpen) setEditProfileOpen(false);
@@ -314,17 +465,17 @@ function HearthWorkspace() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [createGroupOpen, editProfileOpen, leaveConfirmTarget, mobileMenuOpen, voiceSettingsOpen, voiceSettings.inputMode, voiceSettings.pttKey, voice]);
+  }, [changePinOpen, createGroupOpen, editProfileOpen, leaveConfirmTarget, mobileMenuOpen, voiceSettingsOpen, voiceSettings.inputMode, voiceSettings.pttKey, voice]);
 
   const { namedGroups, dmGroups } = useMemo(() => {
     const named: UserGroupIndex[] = [];
     const dms: UserGroupIndex[] = [];
-    for (const g of userGroups) {
+    for (const g of displayUserGroups) {
       if (g.isDm) dms.push(g);
       else named.push(g);
     }
     return { namedGroups: named, dmGroups: dms };
-  }, [userGroups]);
+  }, [displayUserGroups]);
 
   const handleNewDmUnread = useCallback(() => {
     if (voice.deafened) return;
@@ -447,23 +598,40 @@ function HearthWorkspace() {
   const handleCreateGroup = useCallback(
     async (name: string, friendUids: string[]) => {
       if (!uid) return;
-      const newGroupId = await createNamedGroup(uid, name, friendUids);
+      const { groupId: newGroupId, groupKey } = await createNamedGroup(
+        uid,
+        name,
+        friendUids,
+        e2ee.identity?.publicKeySpkiB64,
+      );
+      if (groupKey) {
+        e2ee.cacheGroupKey(newGroupId, groupKey);
+      }
       setActiveView({ kind: 'group', groupId: newGroupId });
     },
-    [uid],
+    [uid, e2ee],
   );
 
   const handleMessageFriend = useCallback(
     async (friend: UserProfile) => {
       if (!uid) return;
       try {
-        const dmGroupId = await openOrCreateDm(uid, friend.uid, friend.displayName, userGroups);
+        const { groupId: dmGroupId, groupKey } = await openOrCreateDm(
+          uid,
+          friend.uid,
+          friend.displayName,
+          userGroups,
+          e2ee.identity?.publicKeySpkiB64,
+        );
+        if (groupKey) {
+          e2ee.cacheGroupKey(dmGroupId, groupKey);
+        }
         setActiveView({ kind: 'group', groupId: dmGroupId });
       } catch {
         showToast(`Add ${friend.displayName} as a friend first to direct message them.`, false);
       }
     },
-    [uid, userGroups, showToast],
+    [uid, userGroups, e2ee, showToast],
   );
 
   const handleSendFriendRequestToMember = useCallback(
@@ -503,15 +671,19 @@ function HearthWorkspace() {
   const handleAddFriendToGroup = useCallback(
     async (friendUid: string) => {
       if (!uid || !activeGroupDoc) return;
+      const groupKey =
+        e2ee.getCachedGroupKey(activeGroupDoc.id) ||
+        (await e2ee.syncActiveGroupKeys(activeGroupDoc.id, activeMemberDocs, profilesMap));
       await addMemberToGroup(
         activeGroupDoc.id,
         activeGroupDoc.name,
         uid,
         friendUid,
         activeGroupDoc.memberCount,
+        groupKey,
       );
     },
-    [uid, activeGroupDoc],
+    [uid, activeGroupDoc, activeMemberDocs, profilesMap, e2ee],
   );
 
   const handleLeaveGroup = useCallback(async () => {
@@ -551,17 +723,31 @@ function HearthWorkspace() {
     async (body: string) => {
       if (!profile || !activeGroupDoc) return;
       const memberUids = activeMemberDocs.map((m) => m.uid);
-      await sendMessage(activeGroupDoc.id, profile, body, memberUids);
+      const groupKey =
+        e2ee.getCachedGroupKey(activeGroupDoc.id) ||
+        (await e2ee.syncActiveGroupKeys(activeGroupDoc.id, activeMemberDocs, profilesMap));
+      if (!groupKey) {
+        showToast('Unlock your encryption PIN first to send encrypted messages.', false);
+        return;
+      }
+      await sendMessage(activeGroupDoc.id, profile, body, memberUids, groupKey);
     },
-    [profile, activeGroupDoc, activeMemberDocs],
+    [profile, activeGroupDoc, activeMemberDocs, profilesMap, e2ee, showToast],
   );
 
   const handleEditMessage = useCallback(
     async (messageId: string, body: string) => {
       if (!activeGroupDoc) return;
-      await editMessage(activeGroupDoc.id, messageId, body);
+      const groupKey =
+        e2ee.getCachedGroupKey(activeGroupDoc.id) ||
+        (await e2ee.syncActiveGroupKeys(activeGroupDoc.id, activeMemberDocs, profilesMap));
+      if (!groupKey) {
+        showToast('Unlock your encryption PIN first to edit encrypted messages.', false);
+        return;
+      }
+      await editMessage(activeGroupDoc.id, messageId, body, groupKey);
     },
-    [activeGroupDoc],
+    [activeGroupDoc, activeMemberDocs, profilesMap, e2ee, showToast],
   );
 
   const handleDeleteMessage = useCallback(
@@ -584,8 +770,11 @@ function HearthWorkspace() {
     if (voice.activeGroupId) {
       await voice.leaveVoice();
     }
+    if (uid) {
+      await clearLocalIdentityKey(uid);
+    }
     await signOut();
-  }, [voice, signOut]);
+  }, [voice, uid, signOut]);
 
   if (!authReady) {
     return (
@@ -598,7 +787,7 @@ function HearthWorkspace() {
   }
 
   if (!user || !profile) {
-    return <SignInScreen theme={theme} onToggleTheme={handleToggleTheme} updater={updater} />;
+    return <SignInScreen theme={theme} onToggleTheme={handleCycleTheme} updater={updater} />;
   }
 
   const isInActiveGroupVoice = Boolean(
@@ -648,8 +837,6 @@ function HearthWorkspace() {
         onMarkGroupRead={markGroupRead}
         onMarkDmRead={markDmRead}
         onSignOut={() => void handleSignOut()}
-        theme={theme}
-        onToggleTheme={handleToggleTheme}
         updater={updater}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
@@ -682,9 +869,10 @@ function HearthWorkspace() {
           members={activeGroupMembers}
           friends={acceptedFriends}
           friendships={friendships}
-          messages={messages}
+          messages={decryptedMessages}
           reactions={reactions}
           loadingMessages={loadingMessages}
+          isEncrypted={Boolean(activeGroupId && e2ee.getCachedGroupKey(activeGroupId))}
           voicePeers={currentVoicePeers}
           voiceSpeakingMap={isInActiveGroupVoice ? voice.speakingMap : {}}
           isInThisVoiceRoom={isInActiveGroupVoice}
@@ -780,8 +968,42 @@ function HearthWorkspace() {
           isInVoice={Boolean(voice.activeGroupId)}
           liveMicLevel={voice.liveMicLevel}
           updater={updater}
+          theme={theme}
+          onChangeTheme={handleSelectTheme}
+          e2eeReady={e2ee.status === 'ready'}
+          onOpenChangePin={() => setChangePinOpen(true)}
           onChange={handleVoiceSettingsChange}
           onClose={() => setVoiceSettingsOpen(false)}
+        />
+      )}
+
+      {(e2ee.status === 'needs-setup' || e2ee.status === 'needs-unlock' || changePinOpen) && (
+        <E2eePinModal
+          mode={
+            changePinOpen
+              ? 'change'
+              : e2ee.status === 'needs-unlock'
+                ? 'unlock'
+                : 'setup'
+          }
+          onSetupPin={async (pin) => {
+            await e2ee.setupPin(pin);
+            showToast('End-to-end encryption enabled with your PIN.', true);
+          }}
+          onUnlockPin={async (pin) => {
+            await e2ee.unlockWithPin(pin);
+            showToast('Encrypted messages unlocked.', true);
+          }}
+          onResetWithNewPin={async (newPin) => {
+            await e2ee.resetIdentityWithNewPin(newPin);
+            showToast('Encryption key reset with your new PIN.', true);
+          }}
+          onChangePin={async (curPin, newPin) => {
+            await e2ee.changePin(curPin, newPin);
+            showToast('Encryption PIN updated.', true);
+          }}
+          onClose={changePinOpen ? () => setChangePinOpen(false) : undefined}
+          onSignOut={() => void handleSignOut()}
         />
       )}
 

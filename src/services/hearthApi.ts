@@ -20,6 +20,12 @@ import {
   type EmojiKey,
 } from '../lib/constants';
 import { isPresetAvatar } from '../lib/avatarPresets';
+import {
+  encryptMessageBody,
+  encryptPreviewText,
+  generateGroupKey,
+  wrapGroupKeyForMember,
+} from '../lib/e2ee';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import type {
   FriendshipRecord,
@@ -49,12 +55,12 @@ export async function ensureUserProfile(user: {
     const safePhoto = '';
     const safeEmail = (user.email || '').slice(0, SCHEMA_LIMITS.EMAIL_MAX);
 
-    let chosenCode = generateFriendCode(safeName);
+    let chosenCode = generateFriendCode();
     for (let attempt = 0; attempt < 5; attempt += 1) {
       const codeRef = doc(db, 'friendCodes', chosenCode);
       const codeSnap = await getDoc(codeRef);
       if (!codeSnap.exists()) break;
-      chosenCode = generateFriendCode(safeName);
+      chosenCode = generateFriendCode();
     }
 
     const batch = writeBatch(db);
@@ -180,7 +186,7 @@ export async function sendFriendRequestByCode(
   ) {
     return {
       ok: false,
-      message: 'Enter a valid friend code (for example, ALEX-4K9M).',
+      message: 'Enter a valid friend code (for example, K7NP-4M9W).',
     };
   }
 
@@ -265,7 +271,8 @@ export async function createNamedGroup(
   creatorUid: string,
   name: string,
   selectedFriendUids: string[],
-): Promise<string> {
+  creatorPublicKey?: string | null,
+): Promise<{ groupId: string; groupKey: CryptoKey | null }> {
   const safeName = name.trim().slice(0, SCHEMA_LIMITS.GROUP_NAME_MAX);
   if (!safeName) throw new Error('Group name is required.');
 
@@ -274,6 +281,33 @@ export async function createNamedGroup(
   ).slice(0, SCHEMA_LIMITS.GROUP_MEMBER_MAX - 1);
   const allMembers = [creatorUid, ...uniqueFriends];
   const groupId = createSafeId('grp');
+
+  let groupKey: CryptoKey | null = null;
+  const wrappedKeysByUid: Record<string, string> = {};
+  if (creatorPublicKey) {
+    try {
+      groupKey = await generateGroupKey();
+      const memberProfiles = await fetchProfilesMap(allMembers);
+      await Promise.all(
+        allMembers.map(async (memberUid) => {
+          const pub =
+            memberUid === creatorUid
+              ? creatorPublicKey
+              : memberProfiles[memberUid]?.e2eePublicKey;
+          if (!pub) return;
+          wrappedKeysByUid[memberUid] = await wrapGroupKeyForMember(
+            groupKey!,
+            pub,
+            groupId,
+            memberUid,
+          );
+        }),
+      );
+    } catch (err) {
+      console.warn('Could not wrap initial group E2EE keys:', err);
+      groupKey = null;
+    }
+  }
 
   try {
     const batch = writeBatch(db);
@@ -289,12 +323,16 @@ export async function createNamedGroup(
     });
 
     for (const memberUid of allMembers) {
-      batch.set(doc(db, 'groups', groupId, 'members', memberUid), {
+      const memberPayload: Record<string, unknown> = {
         uid: memberUid,
         groupId,
         addedBy: creatorUid,
         joinedAt: serverTimestamp(),
-      });
+      };
+      if (wrappedKeysByUid[memberUid]) {
+        memberPayload.wrappedKey = wrappedKeysByUid[memberUid];
+      }
+      batch.set(doc(db, 'groups', groupId, 'members', memberUid), memberPayload);
       batch.set(doc(db, 'users', memberUid, 'groups', groupId), {
         groupId,
         uid: memberUid,
@@ -308,7 +346,7 @@ export async function createNamedGroup(
     }
 
     await batch.commit();
-    return groupId;
+    return { groupId, groupKey };
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `groups/${groupId}`);
   }
@@ -319,9 +357,10 @@ export async function openOrCreateDm(
   friendUid: string,
   friendDisplayName: string,
   existingGroups: UserGroupIndex[],
-): Promise<string> {
+  currentUserPublicKey?: string | null,
+): Promise<{ groupId: string; groupKey: CryptoKey | null }> {
   const existingDm = existingGroups.find((g) => g.isDm && g.otherUid === friendUid);
-  if (existingDm) return existingDm.groupId;
+  if (existingDm) return { groupId: existingDm.groupId, groupKey: null };
 
   const dmKey = pairIdFor(currentUid, friendUid);
   const groupId = `dm_${dmKey}`.slice(0, SCHEMA_LIMITS.ID_MAX);
@@ -329,12 +368,37 @@ export async function openOrCreateDm(
   // Check if the group document already exists for us
   try {
     const existingSnap = await getDoc(doc(db, 'users', currentUid, 'groups', groupId));
-    if (existingSnap.exists()) return groupId;
+    if (existingSnap.exists()) return { groupId, groupKey: null };
   } catch {
     // Proceed to create
   }
 
   const safeFriendLabel = friendDisplayName.trim().slice(0, SCHEMA_LIMITS.GROUP_NAME_MAX) || 'Direct Message';
+
+  let groupKey: CryptoKey | null = null;
+  let currentWrappedKey = '';
+  let friendWrappedKey = '';
+  if (currentUserPublicKey) {
+    try {
+      groupKey = await generateGroupKey();
+      currentWrappedKey = await wrapGroupKeyForMember(
+        groupKey,
+        currentUserPublicKey,
+        groupId,
+        currentUid,
+      );
+      const friendSnap = await getDoc(doc(db, 'profiles', friendUid));
+      const friendPub = friendSnap.exists()
+        ? (friendSnap.data() as UserProfile).e2eePublicKey
+        : undefined;
+      if (friendPub) {
+        friendWrappedKey = await wrapGroupKeyForMember(groupKey, friendPub, groupId, friendUid);
+      }
+    } catch (err) {
+      console.warn('Could not wrap initial DM E2EE keys:', err);
+      groupKey = null;
+    }
+  }
 
   try {
     const batch = writeBatch(db);
@@ -348,18 +412,24 @@ export async function openOrCreateDm(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-    batch.set(doc(db, 'groups', groupId, 'members', currentUid), {
+    const myMemberPayload: Record<string, unknown> = {
       uid: currentUid,
       groupId,
       addedBy: currentUid,
       joinedAt: serverTimestamp(),
-    });
-    batch.set(doc(db, 'groups', groupId, 'members', friendUid), {
+    };
+    if (currentWrappedKey) myMemberPayload.wrappedKey = currentWrappedKey;
+    batch.set(doc(db, 'groups', groupId, 'members', currentUid), myMemberPayload);
+
+    const friendMemberPayload: Record<string, unknown> = {
       uid: friendUid,
       groupId,
       addedBy: currentUid,
       joinedAt: serverTimestamp(),
-    });
+    };
+    if (friendWrappedKey) friendMemberPayload.wrappedKey = friendWrappedKey;
+    batch.set(doc(db, 'groups', groupId, 'members', friendUid), friendMemberPayload);
+
     batch.set(doc(db, 'users', currentUid, 'groups', groupId), {
       groupId,
       uid: currentUid,
@@ -381,7 +451,7 @@ export async function openOrCreateDm(
       lastActivityAt: serverTimestamp(),
     });
     await batch.commit();
-    return groupId;
+    return { groupId, groupKey };
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, `groups/${groupId}`);
   }
@@ -420,20 +490,39 @@ export async function addMemberToGroup(
   addedByUid: string,
   newMemberUid: string,
   currentMemberCount: number,
+  groupKey?: CryptoKey | null,
 ): Promise<void> {
   if (currentMemberCount >= SCHEMA_LIMITS.GROUP_MEMBER_MAX) {
     throw new Error('This group has reached its member limit.');
   }
   const safeName = groupName.trim().slice(0, SCHEMA_LIMITS.GROUP_NAME_MAX) || 'Group';
   const path = `groups/${groupId}/members/${newMemberUid}`;
+
+  let wrappedKey = '';
+  if (groupKey) {
+    try {
+      const snap = await getDoc(doc(db, 'profiles', newMemberUid));
+      const newMemberPub = snap.exists()
+        ? (snap.data() as UserProfile).e2eePublicKey
+        : undefined;
+      if (newMemberPub) {
+        wrappedKey = await wrapGroupKeyForMember(groupKey, newMemberPub, groupId, newMemberUid);
+      }
+    } catch (err) {
+      console.warn('Could not wrap E2EE key for added member:', err);
+    }
+  }
+
   try {
     const batch = writeBatch(db);
-    batch.set(doc(db, 'groups', groupId, 'members', newMemberUid), {
+    const memberPayload: Record<string, unknown> = {
       uid: newMemberUid,
       groupId,
       addedBy: addedByUid,
       joinedAt: serverTimestamp(),
-    });
+    };
+    if (wrappedKey) memberPayload.wrappedKey = wrappedKey;
+    batch.set(doc(db, 'groups', groupId, 'members', newMemberUid), memberPayload);
     batch.set(doc(db, 'users', newMemberUid, 'groups', groupId), {
       groupId,
       uid: newMemberUid,
@@ -489,11 +578,20 @@ export async function sendMessage(
   author: UserProfile,
   rawBody: string,
   memberUids: string[],
+  groupKey?: CryptoKey | null,
 ): Promise<string> {
   const body = rawBody.trim().slice(0, SCHEMA_LIMITS.MESSAGE_MAX);
   if (!body) throw new Error('Message cannot be empty.');
   const messageId = createSafeId('msg');
-  const preview = `${author.displayName.split(' ')[0]}: ${body}`.slice(0, SCHEMA_LIMITS.PREVIEW_MAX);
+  const plainPreview = `${author.displayName.split(' ')[0]}: ${body}`.slice(0, 90);
+
+  const storedBody = groupKey
+    ? await encryptMessageBody(body, groupKey, groupId, messageId)
+    : body;
+  const storedPreview = groupKey
+    ? await encryptPreviewText(plainPreview, groupKey, groupId)
+    : plainPreview.slice(0, SCHEMA_LIMITS.PREVIEW_MAX);
+
   const path = `groups/${groupId}/messages/${messageId}`;
   try {
     await setDoc(doc(db, 'groups', groupId, 'messages', messageId), {
@@ -502,7 +600,7 @@ export async function sendMessage(
       authorId: author.uid,
       authorName: author.displayName.slice(0, SCHEMA_LIMITS.DISPLAY_NAME_MAX),
       authorPhoto: (author.photoURL || '').slice(0, SCHEMA_LIMITS.PHOTO_URL_MAX),
-      body,
+      body: storedBody,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
@@ -512,7 +610,7 @@ export async function sendMessage(
     void Promise.allSettled(
       targetUids.map((uid) =>
         updateDoc(doc(db, 'users', uid, 'groups', groupId), {
-          lastMessagePreview: preview,
+          lastMessagePreview: storedPreview,
           lastActivityAt: serverTimestamp(),
         }),
       ),
@@ -524,13 +622,21 @@ export async function sendMessage(
   }
 }
 
-export async function editMessage(groupId: string, messageId: string, nextBody: string): Promise<void> {
+export async function editMessage(
+  groupId: string,
+  messageId: string,
+  nextBody: string,
+  groupKey?: CryptoKey | null,
+): Promise<void> {
   const body = nextBody.trim().slice(0, SCHEMA_LIMITS.MESSAGE_MAX);
   if (!body) return;
+  const storedBody = groupKey
+    ? await encryptMessageBody(body, groupKey, groupId, messageId)
+    : body;
   const path = `groups/${groupId}/messages/${messageId}`;
   try {
     await updateDoc(doc(db, 'groups', groupId, 'messages', messageId), {
-      body,
+      body: storedBody,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
