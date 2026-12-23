@@ -88,11 +88,11 @@ export function E2eePinModal({
 
   const subtitle =
     mode === 'setup'
-      ? 'Messages are end-to-end encrypted. Pick a 6-digit PIN to back up your encryption key so you can read your history on other PCs.'
+      ? 'Messages are end-to-end encrypted. Pick a 4-digit PIN (or longer) to back up your encryption key so you can read your history on other PCs.'
       : mode === 'change'
         ? 'Your existing message history stays intact — only your encrypted key backup PIN will be updated.'
         : resetFlow
-          ? 'Enter a new 6-digit PIN to generate a fresh encryption key. Previously encrypted messages will no longer be readable, while new messages will work normally.'
+          ? 'Enter a new 4-digit PIN (or longer) to generate a fresh encryption key. Previously encrypted messages will no longer be readable, while new messages will work normally.'
           : 'Enter your Murmur encryption PIN to unlock your encrypted messages on this device.';
 
   const submitLabel = busy
@@ -191,7 +191,7 @@ export function E2eePinModal({
           <div>
             <div className="flex items-center justify-between">
               <label htmlFor="e2ee-pin-input" className="block text-xs font-medium text-[#9E9890]">
-                {mode === 'change' || resetFlow ? 'New PIN (6–12 digits)' : 'PIN (6–12 digits)'}
+                {mode === 'change' || resetFlow ? 'New PIN (4–12 digits)' : 'PIN (4–12 digits)'}
               </label>
               <button
                 type="button"
@@ -211,7 +211,7 @@ export function E2eePinModal({
               disabled={busy}
               value={pin}
               onChange={(e) => setPin(sanitizeDigits(e.target.value))}
-              placeholder="••••••"
+              placeholder="••••"
               className="mt-1.5 h-10 w-full rounded-lg border border-[rgba(255,248,240,0.1)] bg-[#161514] px-3 font-mono text-sm tracking-[0.25em] text-[#EAE6E1] placeholder:tracking-[0.25em] placeholder:text-[#76716A] outline-none transition-colors focus:border-[#6E9E87]"
             />
           </div>
@@ -232,7 +232,7 @@ export function E2eePinModal({
                 disabled={busy}
                 value={confirmPin}
                 onChange={(e) => setConfirmPin(sanitizeDigits(e.target.value))}
-                placeholder="••••••"
+                placeholder="••••"
                 className="mt-1.5 h-10 w-full rounded-lg border border-[rgba(255,248,240,0.1)] bg-[#161514] px-3 font-mono text-sm tracking-[0.25em] text-[#EAE6E1] placeholder:tracking-[0.25em] placeholder:text-[#76716A] outline-none transition-colors focus:border-[#6E9E87]"
               />
             </div>
@@ -246,7 +246,7 @@ export function E2eePinModal({
 
           <button
             type="submit"
-            disabled={busy || pin.length < 6}
+            disabled={busy || pin.length < 4}
             className={`mt-1 inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg text-sm font-medium transition-colors disabled:opacity-50 ${
               resetFlow
                 ? 'bg-[#C96D61] text-[#161514] hover:bg-[#D57D71]'

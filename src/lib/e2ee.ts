@@ -60,8 +60,8 @@ export function isEncryptedText(value: string | null | undefined): boolean {
 
 export function validatePinFormat(pin: string): string | null {
   const trimmed = pin.trim();
-  if (!/^\d{6,12}$/.test(trimmed)) {
-    return 'PIN must be 6 to 12 digits (numbers only).';
+  if (!/^\d{4,12}$/.test(trimmed)) {
+    return 'PIN must be 4 to 12 digits (numbers only).';
   }
   return null;
 }
