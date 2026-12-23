@@ -31,7 +31,7 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEU5NThCN0I0ODc0OUUxQkMKUldTODRVbUh0TGRZNmNkMXpVdUVBUjA2VVZFOXV2cU9ETDlZTU1qbVBXSnpmYnRSTm0vOENPSzEK",
       "endpoints": [
-        "https://github.com/SeanMoe/murmurs/releases/latest/download/latest.json"
+        "https://github.com/SeanMoe/murmur/releases/latest/download/latest.json"
       ],
       "windows": {
         "installMode": "passive"
