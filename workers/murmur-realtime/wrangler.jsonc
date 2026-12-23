@@ -18,8 +18,8 @@
     }
   },
   "vars": {
-    "FIREBASE_PROJECT_ID": "gen-lang-client-0078761747",
-    "FIRESTORE_DATABASE_ID": "ai-studio-efe3809b-b143-4923-91c3-b9217a202067",
+    "FIREBASE_PROJECT_ID": "murmur-8a079",
+    "FIRESTORE_DATABASE_ID": "(default)",
     "MONTHLY_BUDGET_DOLLARS": "5"
   },
   "durable_objects": {

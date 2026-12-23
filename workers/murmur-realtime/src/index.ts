@@ -87,7 +87,7 @@ const AUTH_HANDOFF_DO_NAME = '__auth_handoff__';
 const SFU_SESSIONS_DO_NAME = '__sfu_sessions__';
 const HANDOFF_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const SFU_SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
-const DEFAULT_FIRESTORE_DB_ID = 'ai-studio-efe3809b-b143-4923-91c3-b9217a202067';
+const DEFAULT_FIRESTORE_DB_ID = '(default)';
 
 const ALLOWED_CORS_ORIGINS = new Set([
   'http://tauri.localhost',
@@ -95,8 +95,8 @@ const ALLOWED_CORS_ORIGINS = new Set([
   'http://localhost:3000',
   'http://127.0.0.1:3000',
   'https://murmur-realtime.murmur-rtc-sean.workers.dev',
-  'https://gen-lang-client-0078761747.web.app',
-  'https://gen-lang-client-0078761747.firebaseapp.com',
+  'https://murmur-8a079.web.app',
+  'https://murmur-8a079.firebaseapp.com',
 ]);
 
 // Isolate-scoped caches
