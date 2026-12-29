@@ -810,20 +810,6 @@ function HearthWorkspace() {
     await signOut();
   }, [voice, uid, signOut]);
 
-  if (!authReady) {
-    return (
-      <div className="flex h-screen w-full items-center justify-center bg-[#161514]">
-        <span className="font-display text-lg font-medium tracking-tight text-[#9E9890]">
-          Murmur
-        </span>
-      </div>
-    );
-  }
-
-  if (!user || !profile) {
-    return <SignInScreen theme={theme} onToggleTheme={handleCycleTheme} updater={updater} />;
-  }
-
   // Overlay live displayName & photoURL from profilesMap onto messages and voice peers
   // so renaming or changing an avatar immediately updates every chat message & voice pill.
   const liveMessages = useMemo(
@@ -867,6 +853,20 @@ function HearthWorkspace() {
       };
     });
   }, [isInActiveGroupVoice, voice.peers, activeGroupVoicePeers, profilesMap]);
+
+  if (!authReady) {
+    return (
+      <div className="flex h-screen w-full items-center justify-center bg-[#161514]">
+        <span className="font-display text-lg font-medium tracking-tight text-[#9E9890]">
+          Murmur
+        </span>
+      </div>
+    );
+  }
+
+  if (!user || !profile) {
+    return <SignInScreen theme={theme} onToggleTheme={handleCycleTheme} updater={updater} />;
+  }
 
   return (
     <div className="flex h-screen w-full overflow-hidden bg-[#161514] text-[#EAE6E1]">
