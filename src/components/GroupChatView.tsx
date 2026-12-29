@@ -1,8 +1,10 @@
 import {
   Check,
   Copy,
+  ExternalLink,
   HeadphoneOff,
   Headphones,
+  Link2,
   Loader2,
   Lock,
   LogOut,
@@ -49,7 +51,9 @@ import type {
 } from '../types/hearth';
 import { formatKeyCode, type VoiceInputMode } from '../types/voiceSettings';
 import type { RemoteScreenStream } from '../hooks/useVoiceRoom';
+import { renderLinkedText } from '../lib/linkify';
 import type { ScreenShareMeta } from '../lib/realtimeClient';
+import { openExternalUrl } from '../lib/tauri';
 import type { LiveStreamStats, ScreenShareOptions } from '../lib/videoEncoder';
 import { Avatar } from './Avatar';
 import { useContextMenu, type ContextMenuEntry } from './ContextMenu';
@@ -826,6 +830,10 @@ export function GroupChatView({
                     <article
                       onContextMenu={(e) => {
                         if (editingMessageId === msg.id) return;
+                        const clickedAnchor = (e.target as HTMLElement | null)?.closest?.(
+                          'a[data-chat-link]',
+                        ) as HTMLAnchorElement | null;
+                        const clickedHref = clickedAnchor?.getAttribute('data-chat-link') || null;
                         const selection = window.getSelection?.()?.toString().trim() || '';
                         const items: ContextMenuEntry[] = [
                           {
@@ -844,6 +852,27 @@ export function GroupChatView({
                             }),
                           },
                           { type: 'separator' },
+                        ];
+                        if (clickedHref) {
+                          items.push(
+                            {
+                              label: 'Open link',
+                              icon: <ExternalLink className="h-3.5 w-3.5" />,
+                              onSelect: () => void openExternalUrl(clickedHref),
+                            },
+                            {
+                              label: 'Copy link',
+                              icon: <Link2 className="h-3.5 w-3.5" />,
+                              onSelect: () => {
+                                void navigator.clipboard
+                                  ?.writeText(clickedHref)
+                                  .catch(() => undefined);
+                              },
+                            },
+                            { type: 'separator' },
+                          );
+                        }
+                        items.push(
                           {
                             label: 'Quote reply',
                             icon: <Reply className="h-3.5 w-3.5" />,
@@ -858,7 +887,7 @@ export function GroupChatView({
                                 .catch(() => undefined);
                             },
                           },
-                        ];
+                        );
                         if (isOwn) {
                           items.push(
                             { type: 'separator' },
@@ -959,11 +988,11 @@ export function GroupChatView({
                               <div>
                                 {quoteLines.length > 0 && (
                                   <div className="mb-1 rounded-r-md border-l-2 border-[#7B8FA1] bg-[#1E1C1A]/80 px-2.5 py-1 text-xs leading-snug text-[#9E9890]">
-                                    {quoteLines.join(' ')}
+                                    {renderLinkedText(quoteLines.join(' '))}
                                   </div>
                                 )}
                                 <p className="whitespace-pre-wrap break-words text-[15px] leading-[1.52] text-[#EAE6E1]/95">
-                                  {quoteLines.length > 0 ? remainder : msg.body}
+                                  {renderLinkedText(quoteLines.length > 0 ? remainder : msg.body)}
                                   {isEdited && (
                                     <span className="ml-1.5 text-[11px] text-[#76716A]">
                                       (edited)

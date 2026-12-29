@@ -7,8 +7,9 @@ import {
   orderBy,
   query,
   where,
+  type Unsubscribe,
 } from 'firebase/firestore';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ContextMenuProvider } from './components/ContextMenu';
 import { CreateGroupModal } from './components/CreateGroupModal';
 import { E2eePinModal } from './components/E2eePinModal';
@@ -40,7 +41,6 @@ import {
   createNamedGroup,
   deleteMessage,
   editMessage,
-  fetchProfilesMap,
   leaveGroup,
   leaveGroupById,
   openOrCreateDm,
@@ -145,24 +145,6 @@ function HearthWorkspace() {
     if (e2ee.status !== 'ready' || !activeGroupId || activeMemberDocs.length === 0) return;
     void e2ee.syncActiveGroupKeys(activeGroupId, activeMemberDocs, profilesMap);
   }, [e2ee.status, e2ee.identity, e2ee.syncActiveGroupKeys, activeGroupId, activeMemberDocs, profilesMap]);
-
-  // If any active group member lacks a wrappedKey and we haven't seen their e2eePublicKey yet, refresh their profile
-  useEffect(() => {
-    if (e2ee.status !== 'ready' || !uid || !activeGroupId || activeMemberDocs.length === 0) return;
-    const stalePubUids = activeMemberDocs
-      .filter((m) => m.uid !== uid && !m.wrappedKey && !profilesMap[m.uid]?.e2eePublicKey)
-      .map((m) => m.uid);
-    if (stalePubUids.length === 0) return;
-    let cancelled = false;
-    void fetchProfilesMap(stalePubUids).then((loaded) => {
-      if (!cancelled && Object.keys(loaded).length > 0) {
-        setProfilesMap((prev) => ({ ...prev, ...loaded }));
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [e2ee.status, uid, activeGroupId, activeMemberDocs]);
 
   // Decrypt active group messages locally
   useEffect(() => {
@@ -408,29 +390,81 @@ function HearthWorkspace() {
     };
   }, [authReady, uid, activeGroupId]);
 
-  // Fetch missing user profiles for friends, DM partners, and active group members
-  useEffect(() => {
-    if (!authReady || !uid) return;
+  // Push-based real-time profile subscriptions (zero polling):
+  // Firestore pushes updates only when a friend/member actually changes their displayName, avatar, or E2EE key.
+  const profileUnsubsRef = useRef<Map<string, Unsubscribe>>(new Map());
+  const watchedProfileUids = useMemo(() => {
+    if (!authReady || !uid) return [];
     const needed = new Set<string>();
     friendships.forEach((f) => f.participants.forEach((p) => needed.add(p)));
     userGroups.forEach((g) => {
       if (g.otherUid) needed.add(g.otherUid);
     });
     activeMemberDocs.forEach((m) => needed.add(m.uid));
+    messages.forEach((m) => needed.add(m.authorId));
+    rawActiveGroupVoicePeers.forEach((p) => needed.add(p.uid));
+    voice.peers.forEach((p) => needed.add(p.uid));
+    needed.delete(uid);
+    return Array.from(needed).filter(Boolean).sort().slice(0, 60);
+  }, [authReady, uid, friendships, userGroups, activeMemberDocs, messages, rawActiveGroupVoicePeers, voice.peers]);
 
-    const missing = Array.from(needed).filter((id) => id && !profilesMap[id]);
-    if (missing.length === 0) return;
+  const watchedProfileKey = watchedProfileUids.join(',');
 
-    let cancelled = false;
-    void fetchProfilesMap(missing).then((loaded) => {
-      if (!cancelled && Object.keys(loaded).length > 0) {
-        setProfilesMap((prev) => ({ ...prev, ...loaded }));
+  useEffect(() => {
+    const subs = profileUnsubsRef.current;
+    if (!authReady || !uid) {
+      subs.forEach((unsub) => unsub());
+      subs.clear();
+      return;
+    }
+
+    const desiredSet = new Set(watchedProfileUids);
+
+    // Tear down listeners for UIDs no longer relevant
+    for (const [existingUid, unsub] of subs.entries()) {
+      if (!desiredSet.has(existingUid)) {
+        unsub();
+        subs.delete(existingUid);
       }
-    });
+    }
+
+    // Attach push listeners for newly seen UIDs
+    for (const targetUid of watchedProfileUids) {
+      if (subs.has(targetUid)) continue;
+      const unsub = onSnapshot(
+        doc(db, 'profiles', targetUid),
+        (snap) => {
+          if (!snap.exists()) return;
+          const nextProfile = snap.data() as UserProfile;
+          setProfilesMap((prev) => {
+            const cur = prev[targetUid];
+            if (
+              cur &&
+              cur.displayName === nextProfile.displayName &&
+              cur.photoURL === nextProfile.photoURL &&
+              cur.e2eePublicKey === nextProfile.e2eePublicKey &&
+              cur.friendCode === nextProfile.friendCode
+            ) {
+              return prev;
+            }
+            return { ...prev, [targetUid]: nextProfile };
+          });
+        },
+        (error) => {
+          console.warn(`Could not subscribe to profile ${targetUid}`, error);
+        },
+      );
+      subs.set(targetUid, unsub);
+    }
+  }, [authReady, uid, watchedProfileKey]);
+
+  useEffect(() => {
+    const subs = profileUnsubsRef.current;
     return () => {
-      cancelled = true;
+      subs.forEach((unsub) => unsub());
+      subs.clear();
     };
-  }, [authReady, uid, friendships, userGroups, activeMemberDocs, profilesMap]);
+  }, []);
 
   // Keyboard shortcuts: M = mute, D = deafen (when in voice and not typing), Esc = close modals
   useEffect(() => {
@@ -790,10 +824,49 @@ function HearthWorkspace() {
     return <SignInScreen theme={theme} onToggleTheme={handleCycleTheme} updater={updater} />;
   }
 
+  // Overlay live displayName & photoURL from profilesMap onto messages and voice peers
+  // so renaming or changing an avatar immediately updates every chat message & voice pill.
+  const liveMessages = useMemo(
+    () =>
+      decryptedMessages.map((m) => {
+        const liveProfile = profilesMap[m.authorId];
+        if (!liveProfile) return m;
+        if (
+          liveProfile.displayName === m.authorName &&
+          liveProfile.photoURL === m.authorPhoto
+        ) {
+          return m;
+        }
+        return {
+          ...m,
+          authorName: liveProfile.displayName,
+          authorPhoto: liveProfile.photoURL,
+        };
+      }),
+    [decryptedMessages, profilesMap],
+  );
+
   const isInActiveGroupVoice = Boolean(
     activeGroupId && voice.activeGroupId === activeGroupId,
   );
-  const currentVoicePeers = isInActiveGroupVoice ? voice.peers : activeGroupVoicePeers;
+  const currentVoicePeers = useMemo(() => {
+    const raw = isInActiveGroupVoice ? voice.peers : activeGroupVoicePeers;
+    return raw.map((peer) => {
+      const liveProfile = profilesMap[peer.uid];
+      if (!liveProfile) return peer;
+      if (
+        liveProfile.displayName === peer.displayName &&
+        liveProfile.photoURL === peer.photoURL
+      ) {
+        return peer;
+      }
+      return {
+        ...peer,
+        displayName: liveProfile.displayName,
+        photoURL: liveProfile.photoURL,
+      };
+    });
+  }, [isInActiveGroupVoice, voice.peers, activeGroupVoicePeers, profilesMap]);
 
   return (
     <div className="flex h-screen w-full overflow-hidden bg-[#161514] text-[#EAE6E1]">
@@ -869,7 +942,7 @@ function HearthWorkspace() {
           members={activeGroupMembers}
           friends={acceptedFriends}
           friendships={friendships}
-          messages={decryptedMessages}
+          messages={liveMessages}
           reactions={reactions}
           loadingMessages={loadingMessages}
           isEncrypted={Boolean(activeGroupId && e2ee.getCachedGroupKey(activeGroupId))}

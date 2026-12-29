@@ -61,3 +61,25 @@ export async function listenNativePttState(
   });
   return unlisten;
 }
+
+export async function openExternalUrl(rawUrl: string): Promise<void> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+
+  if (isTauriDesktop()) {
+    try {
+      const { invoke } = await loadTauriCore();
+      await invoke('open_external_url', { url: parsed.toString() });
+      return;
+    } catch (error) {
+      console.warn('Failed to open external URL via Tauri command:', error);
+    }
+  }
+
+  window.open(parsed.toString(), '_blank', 'noopener,noreferrer');
+}

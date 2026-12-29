@@ -5,6 +5,11 @@ import type { AppUpdaterState } from '../hooks/useAppUpdater';
 import { getNativePttStatus, isTauriDesktop, setNativePttBinding } from '../lib/tauri';
 import { APP_THEMES, type AppTheme } from '../lib/theme';
 import {
+  computeVoiceMeterLevel,
+  createVoiceHighpassFilter,
+  VOICE_METER_FFT_SIZE,
+} from '../lib/voiceMeter';
+import {
   buildPttBinding,
   DEFAULT_VOICE_SETTINGS,
   formatKeyCode,
@@ -221,26 +226,24 @@ export function VoiceSettingsModal({
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       const ctx = new AudioCtx();
       const source = ctx.createMediaStreamSource(stream);
+      const highpass = createVoiceHighpassFilter(ctx);
       const gain = ctx.createGain();
       gain.gain.value = settings.inputVolume / 100;
       const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
-      analyser.smoothingTimeConstant = 0.55;
-      source.connect(gain);
+      analyser.fftSize = VOICE_METER_FFT_SIZE;
+      source.connect(highpass);
+      highpass.connect(gain);
       gain.connect(analyser);
 
-      const data = new Uint8Array(analyser.frequencyBinCount);
+      const floatBuf = new Float32Array(analyser.fftSize);
       const interval = window.setInterval(() => {
-        analyser.getByteFrequencyData(data);
-        let sum = 0;
-        for (let i = 0; i < data.length; i += 1) sum += data[i];
-        const avg = sum / data.length;
-        setTestLevel(Math.min(100, Math.round((avg / 90) * 100)));
-      }, 60);
+        setTestLevel(computeVoiceMeterLevel(analyser, floatBuf));
+      }, 50);
 
       testCleanupRef.current = () => {
         window.clearInterval(interval);
         source.disconnect();
+        highpass.disconnect();
         gain.disconnect();
         analyser.disconnect();
         stream.getTracks().forEach((t) => t.stop());
@@ -557,7 +560,7 @@ export function VoiceSettingsModal({
                 {
                   key: 'autoGainControl',
                   title: 'Auto gain control',
-                  desc: 'Levels quiet and loud speech automatically.',
+                  desc: 'Boosts quiet mics automatically (off by default to prevent amplifying background videos during silence).',
                 },
               ] as const
             ).map((item) => {

@@ -38,6 +38,15 @@ import {
   type LiveStreamStats,
   type ScreenShareOptions,
 } from '../lib/videoEncoder';
+import {
+  computeVoiceMeterLevel,
+  createVoiceHighpassFilter,
+  createVoiceLimiter,
+  VAD_ATTACK_FRAMES,
+  VAD_HOLD_MS,
+  VAD_HYSTERESIS_DB_PERCENT,
+  VOICE_METER_FFT_SIZE,
+} from '../lib/voiceMeter';
 import { playVoiceTone } from '../lib/voiceTones';
 import type { UserProfile, VoicePeerRecord } from '../types/hearth';
 import {
@@ -356,7 +365,9 @@ export function useVoiceRoom(
   const outgoingStreamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const micSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const highpassRef = useRef<BiquadFilterNode | null>(null);
   const inputGainRef = useRef<GainNode | null>(null);
+  const limiterRef = useRef<DynamicsCompressorNode | null>(null);
   const gateGainRef = useRef<GainNode | null>(null);
   const micAnalyserRef = useRef<AnalyserNode | null>(null);
   const micMeterTimerRef = useRef<number | null>(null);
@@ -486,7 +497,7 @@ export function useVoiceRoom(
         }
         const ctx = audioCtxRef.current;
         const nextSource = ctx.createMediaStreamSource(nextStream);
-        nextSource.connect(inputGainRef.current);
+        nextSource.connect(highpassRef.current || inputGainRef.current);
         try {
           micSourceRef.current?.disconnect();
         } catch {
@@ -1084,14 +1095,18 @@ export function useVoiceRoom(
     }
     try {
       micSourceRef.current?.disconnect();
+      highpassRef.current?.disconnect();
       inputGainRef.current?.disconnect();
+      limiterRef.current?.disconnect();
       gateGainRef.current?.disconnect();
       micAnalyserRef.current?.disconnect();
     } catch {
       // Ignore disconnect errors
     }
     micSourceRef.current = null;
+    highpassRef.current = null;
     inputGainRef.current = null;
+    limiterRef.current = null;
     gateGainRef.current = null;
     micAnalyserRef.current = null;
     outgoingStreamRef.current?.getTracks().forEach((t) => t.stop());
@@ -1209,7 +1224,9 @@ export function useVoiceRoom(
 
       setJoiningStage('Connecting to voice server…');
 
-      // Build processed outgoing audio graph: raw -> inputGain -> analyser -> gateGain -> destination
+      // Build processed outgoing audio graph:
+      // raw -> highpass(100Hz) -> inputGain -> [analyser (dBFS RMS)]
+      //                                     -> limiter (soft safety compressor) -> gateGain -> destination
       const AudioCtx = getAudioContextCtor();
       if (AudioCtx) {
         const ctx = new AudioCtx();
@@ -1217,23 +1234,28 @@ export function useVoiceRoom(
           void ctx.resume().catch(() => undefined);
         }
         const source = ctx.createMediaStreamSource(rawStream);
+        const highpass = createVoiceHighpassFilter(ctx);
         const inputGain = ctx.createGain();
         inputGain.gain.value = currentSettings.inputVolume / 100;
         const analyser = ctx.createAnalyser();
-        analyser.fftSize = 256;
-        analyser.smoothingTimeConstant = 0.55;
+        analyser.fftSize = VOICE_METER_FFT_SIZE;
+        const limiter = createVoiceLimiter(ctx);
         const gateGain = ctx.createGain();
-        gateGain.gain.value = currentSettings.inputMode === 'ptt' ? 0 : 1;
+        gateGain.gain.value = 0;
         const destination = ctx.createMediaStreamDestination();
 
-        source.connect(inputGain);
+        source.connect(highpass);
+        highpass.connect(inputGain);
         inputGain.connect(analyser);
-        inputGain.connect(gateGain);
+        inputGain.connect(limiter);
+        limiter.connect(gateGain);
         gateGain.connect(destination);
 
         audioCtxRef.current = ctx;
         micSourceRef.current = source;
+        highpassRef.current = highpass;
         inputGainRef.current = inputGain;
+        limiterRef.current = limiter;
         micAnalyserRef.current = analyser;
         gateGainRef.current = gateGain;
         rawStreamRef.current = rawStream;
@@ -1245,14 +1267,18 @@ export function useVoiceRoom(
           currentSettings.autoGainControl,
         ]);
 
-        const data = new Uint8Array(analyser.frequencyBinCount);
+        const floatBuf = new Float32Array(analyser.fftSize);
+        let vadGateOpen = false;
+        let vadConsecutiveAbove = 0;
+        let lastUiMeterAt = 0;
+
         micMeterTimerRef.current = window.setInterval(() => {
-          analyser.getByteFrequencyData(data);
-          let sum = 0;
-          for (let i = 0; i < data.length; i += 1) sum += data[i];
-          const avg = sum / data.length;
-          const level = Math.min(100, Math.round((avg / 90) * 100));
-          setLiveMicLevel(level);
+          const level = computeVoiceMeterLevel(analyser, floatBuf);
+          const now = Date.now();
+          if (now - lastUiMeterAt >= 55) {
+            lastUiMeterAt = now;
+            setLiveMicLevel(level);
+          }
 
           const s = settingsRef.current;
           const isMutedOrDeafened = mutedRef.current || deafenedRef.current;
@@ -1260,24 +1286,49 @@ export function useVoiceRoom(
 
           if (!isMutedOrDeafened) {
             if (s.inputMode === 'ptt') {
+              vadGateOpen = false;
+              vadConsecutiveAbove = 0;
               shouldTransmit = pttActiveRef.current;
             } else {
-              const now = Date.now();
-              if (level >= s.vadThreshold) {
-                vadLastOpenAtRef.current = now;
-                shouldTransmit = true;
+              const openThreshold = s.vadThreshold;
+              const closeThreshold = Math.max(0, openThreshold - VAD_HYSTERESIS_DB_PERCENT);
+
+              if (vadGateOpen) {
+                if (level >= closeThreshold) {
+                  vadLastOpenAtRef.current = now;
+                  shouldTransmit = true;
+                } else if (now - vadLastOpenAtRef.current < VAD_HOLD_MS) {
+                  shouldTransmit = true;
+                } else {
+                  vadGateOpen = false;
+                  vadConsecutiveAbove = 0;
+                  shouldTransmit = false;
+                }
+              } else if (level >= openThreshold) {
+                vadConsecutiveAbove += 1;
+                // Open immediately on strong speech onset (+10 above threshold) or after 2 consecutive ticks
+                if (level >= openThreshold + 10 || vadConsecutiveAbove >= VAD_ATTACK_FRAMES) {
+                  vadGateOpen = true;
+                  vadLastOpenAtRef.current = now;
+                  shouldTransmit = true;
+                }
               } else {
-                shouldTransmit = now - vadLastOpenAtRef.current < 280;
+                vadConsecutiveAbove = 0;
               }
             }
+          } else {
+            vadGateOpen = false;
+            vadConsecutiveAbove = 0;
           }
 
-          gateGain.gain.setTargetAtTime(shouldTransmit ? 1 : 0, ctx.currentTime, 0.015);
-          setSpeakingForUid(
-            me.uid,
-            shouldTransmit && (s.inputMode === 'ptt' || level >= s.vadThreshold),
+          // Fast 8ms attack so first syllables never clip; smooth 35ms release to avoid harsh clicks
+          gateGain.gain.setTargetAtTime(
+            shouldTransmit ? 1 : 0,
+            ctx.currentTime,
+            shouldTransmit ? 0.008 : 0.035,
           );
-        }, 60);
+          setSpeakingForUid(me.uid, shouldTransmit && (s.inputMode === 'ptt' || vadGateOpen));
+        }, 30);
       } else {
         rawStreamRef.current = rawStream;
         outgoingStreamRef.current = rawStream;

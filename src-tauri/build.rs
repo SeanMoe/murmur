@@ -1,7 +1,11 @@
 fn main() {
     tauri_build::try_build(
         tauri_build::Attributes::new().app_manifest(
-            tauri_build::AppManifest::new().commands(&["set_ptt_binding", "get_ptt_status"]),
+            tauri_build::AppManifest::new().commands(&[
+                "set_ptt_binding",
+                "get_ptt_status",
+                "open_external_url",
+            ]),
         ),
     )
     .expect("failed to run tauri-build");

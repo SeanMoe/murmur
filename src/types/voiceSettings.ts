@@ -22,25 +22,50 @@ export const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   inputVolume: 100,
   outputVolume: 100,
   inputMode: 'vad',
-  vadThreshold: 18,
+  vadThreshold: 35,
   pttKey: 'Space',
   pttReleaseMs: 220,
   echoCancellation: true,
   noiseSuppression: true,
-  autoGainControl: true,
+  autoGainControl: false,
   opusBitrateKbps: 64,
 };
 
 const STORAGE_KEY = 'hearth_voice_settings_v1';
+const CURRENT_AUDIO_PIPELINE_VERSION = 2;
+
+interface StoredVoiceSettings extends Partial<VoiceSettings> {
+  audioPipelineVersion?: number;
+}
 
 export function loadVoiceSettings(): VoiceSettings {
   if (typeof window === 'undefined') return DEFAULT_VOICE_SETTINGS;
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_VOICE_SETTINGS;
-    const parsed = JSON.parse(raw) as Partial<VoiceSettings>;
+    const parsed = JSON.parse(raw) as StoredVoiceSettings;
     const bitrate = parsed.opusBitrateKbps;
-    return {
+    const needsV2Migration = (parsed.audioPipelineVersion ?? 1) < CURRENT_AUDIO_PIPELINE_VERSION;
+
+    // Migrate v1 installs off WebRTC AGC (which pumps background video bleed during silence
+    // and causes loud first-word bursts) and recalibrate the old 18% FFT threshold to dBFS RMS.
+    let migratedVadThreshold =
+      typeof parsed.vadThreshold === 'number'
+        ? Math.max(0, Math.min(100, parsed.vadThreshold))
+        : DEFAULT_VOICE_SETTINGS.vadThreshold;
+    let migratedAgc =
+      typeof parsed.autoGainControl === 'boolean'
+        ? parsed.autoGainControl
+        : DEFAULT_VOICE_SETTINGS.autoGainControl;
+
+    if (needsV2Migration) {
+      migratedAgc = false;
+      if (migratedVadThreshold <= 24) {
+        migratedVadThreshold = DEFAULT_VOICE_SETTINGS.vadThreshold;
+      }
+    }
+
+    const loaded: VoiceSettings = {
       inputDeviceId: typeof parsed.inputDeviceId === 'string' ? parsed.inputDeviceId : '',
       outputDeviceId: typeof parsed.outputDeviceId === 'string' ? parsed.outputDeviceId : '',
       inputVolume:
@@ -52,10 +77,7 @@ export function loadVoiceSettings(): VoiceSettings {
           ? Math.max(0, Math.min(100, parsed.outputVolume))
           : DEFAULT_VOICE_SETTINGS.outputVolume,
       inputMode: parsed.inputMode === 'ptt' ? 'ptt' : 'vad',
-      vadThreshold:
-        typeof parsed.vadThreshold === 'number'
-          ? Math.max(0, Math.min(100, parsed.vadThreshold))
-          : DEFAULT_VOICE_SETTINGS.vadThreshold,
+      vadThreshold: migratedVadThreshold,
       pttKey:
         typeof parsed.pttKey === 'string' && parsed.pttKey.length > 0
           ? parsed.pttKey
@@ -72,12 +94,15 @@ export function loadVoiceSettings(): VoiceSettings {
         typeof parsed.noiseSuppression === 'boolean'
           ? parsed.noiseSuppression
           : DEFAULT_VOICE_SETTINGS.noiseSuppression,
-      autoGainControl:
-        typeof parsed.autoGainControl === 'boolean'
-          ? parsed.autoGainControl
-          : DEFAULT_VOICE_SETTINGS.autoGainControl,
+      autoGainControl: migratedAgc,
       opusBitrateKbps: bitrate === 32 || bitrate === 64 || bitrate === 96 ? bitrate : 64,
     };
+
+    if (needsV2Migration) {
+      saveVoiceSettings(loaded);
+    }
+
+    return loaded;
   } catch {
     return DEFAULT_VOICE_SETTINGS;
   }
@@ -86,7 +111,11 @@ export function loadVoiceSettings(): VoiceSettings {
 export function saveVoiceSettings(settings: VoiceSettings): void {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+    const payload: StoredVoiceSettings = {
+      ...settings,
+      audioPipelineVersion: CURRENT_AUDIO_PIPELINE_VERSION,
+    };
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
   } catch {
     // Ignore storage quota errors
   }

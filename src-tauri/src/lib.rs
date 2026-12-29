@@ -2,6 +2,44 @@ mod ptt;
 
 use tauri::{webview::NewWindowResponse, window::Color, WebviewUrl, WebviewWindowBuilder};
 
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let parsed = tauri::Url::parse(url.trim()).map_err(|_| "Invalid URL".to_string())?;
+    if (parsed.scheme() != "http" && parsed.scheme() != "https") || parsed.host_str().is_none() {
+        return Err("Only http:// and https:// URLs are allowed".to_string());
+    }
+    let target = parsed.as_str();
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", target])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+    }
+
+    Ok(())
+}
+
 fn is_allowed_popup_url(url: &tauri::Url) -> bool {
     let raw = url.as_str();
     if raw == "about:blank" || url.scheme() == "about" {
@@ -77,6 +115,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             ptt::set_ptt_binding,
             ptt::get_ptt_status,
+            open_external_url,
         ])
         .setup(|app| {
             ptt::spawn_listener(app.handle().clone());

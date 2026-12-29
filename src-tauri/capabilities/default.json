@@ -9,6 +9,7 @@
     "updater:default",
     "process:allow-restart",
     "allow-set-ptt-binding",
-    "allow-get-ptt-status"
+    "allow-get-ptt-status",
+    "allow-open-external-url"
   ]
 }

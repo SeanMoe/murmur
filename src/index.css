@@ -242,6 +242,8 @@ html[data-theme]:not([data-theme="hearth"]) .text-\[\#8EC2A8\] { color: var(--t-
 html[data-theme]:not([data-theme="hearth"]) .hover\:text-\[\#EAE6E1\]:hover { color: var(--t-text); }
 html[data-theme]:not([data-theme="hearth"]) .hover\:text-\[\#9E9890\]:hover { color: var(--t-text-sec); }
 html[data-theme]:not([data-theme="hearth"]) .hover\:text-\[\#8EC2A8\]:hover { color: var(--t-sage-soft); }
+html[data-theme]:not([data-theme="hearth"]) .decoration-\[\#7B8FA1\]\/50 { text-decoration-color: var(--t-accent-60); }
+html[data-theme]:not([data-theme="hearth"]) .hover\:decoration-\[\#EAE6E1\]:hover { text-decoration-color: var(--t-text); }
 html[data-theme]:not([data-theme="hearth"]) .placeholder\:text-\[\#76716A\]::placeholder { color: var(--t-text-muted); }
 
 html[data-theme]:not([data-theme="hearth"]) .border-\[rgba\(255\,248\,240\,0\.06\)\] { border-color: var(--t-border-06); }
